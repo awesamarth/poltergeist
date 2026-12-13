@@ -782,6 +782,7 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
         "get_browser_state"
             | "browser_prepare"
             | "browser_navigate"
+            | "browser_open_tab"
             | "browser_motion_policy"
             | "browser_click"
             | "browser_type"

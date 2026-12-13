@@ -158,7 +158,7 @@ impl SessionManifest {
                     ));
                 }
             }
-            "browser_navigate" => {
+            "browser_navigate" | "browser_open_tab" => {
                 let url = args
                     .get("url")
                     .and_then(serde_json::Value::as_str)
