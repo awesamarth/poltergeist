@@ -48,6 +48,7 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
     registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
     registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
+    registry.register(Box::new(BrowserOpenTabTool::new(engine.clone())));
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
@@ -1678,6 +1679,177 @@ impl Tool for BrowserNavigateTool {
             }
             Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
         }
+    }
+}
+
+// ── browser_open_tab (jevdrive fork) ─────────────────────────────────────────
+//
+// Open a URL in a new tab of an exactly-bound window and return that tab's id.
+// Without it a caller opening a page has to guess which tab is the new one
+// (tab ids change on every bind, `active` is unknown while the browser is in the
+// background, and the URL may already be open in another tab).
+
+pub struct BrowserOpenTabTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserOpenTabTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        let def = ToolDef {
+            name: "browser_open_tab".into(),
+            description: "Open a URL (http/https/about only) in a new, selected tab of an \
+                exactly-bound browser window and return the new tab's tab_id (valid for this \
+                target_id). tab_id names any existing tab of that window; it is not changed. \
+                Refused, with the new tab closed again, if the browser opens it in another \
+                window."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": schema_target_id(),
+                    "tab_id": schema_tab_id(),
+                    "url": { "type": "string", "description": "URL for the new tab (http:, https:, or about:)." },
+                    "session": schema_session(),
+                },
+                "required": ["target_id", "tab_id", "url"],
+                "additionalProperties": true
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        };
+        Self { def, engine }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserOpenTabTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
+        // Same policy as navigating: the destination's origin is checked.
+        if adapter_id == "browser_bound_input" {
+            browser_protected_resource_scope(&self.engine, args, "browser_navigate").await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let (target_id, tab_id, url) = match (
+            args.require_str("target_id"),
+            args.require_str("tab_id"),
+            args.require_str("url"),
+        ) {
+            (Ok(t), Ok(tab), Ok(u)) => (t, tab, u),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("about:"))
+        {
+            return ToolResult::error(format!(
+                "browser_open_tab only accepts http/https/about URLs, got: {url}"
+            ));
+        }
+
+        let _mutation = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
+            .await
+        {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+
+        let created = match validated
+            .conn
+            .call(None, "Target.createTarget", json!({ "url": url, "background": false }))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return ToolResult::error(format!("Target.createTarget failed: {e}")),
+        };
+        let Some(cdp_target_id) = created.get("targetId").and_then(Value::as_str).map(str::to_owned)
+        else {
+            return ToolResult::error("Target.createTarget returned no targetId");
+        };
+
+        // Chromium opens it in the profile's last active window: prove it is this one.
+        let window = validated
+            .conn
+            .call(None, "Browser.getWindowForTarget", json!({ "targetId": cdp_target_id }))
+            .await
+            .ok()
+            .and_then(|w| w.get("windowId").and_then(Value::as_i64));
+        if window.is_none() || window != validated.record.cdp_window_id {
+            let _ = validated
+                .conn
+                .call(None, "Target.closeTarget", json!({ "targetId": cdp_target_id }))
+                .await;
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "the browser opened the new tab in another window (its last active one); the tab was \
+                 closed again. Bind the browser's frontmost window and retry.",
+            )
+            .to_tool_result();
+        }
+
+        let new_tab_id = self.engine.store.mint_tab_id();
+        let record = super::store::TabRecord {
+            tab_id: new_tab_id.clone(),
+            cdp_target_id: cdp_target_id.clone(),
+            title: String::new(),
+            url: url.clone(),
+            active: Some(true),
+            generation: validated.record.generation,
+            snapshots: std::collections::HashMap::new(),
+        };
+        self.engine.store.update_target(&session, &target_id, |rec| {
+            for tab in rec.tabs.values_mut() {
+                tab.active = Some(false);
+            }
+            rec.tabs.insert(new_tab_id.clone(), record);
+        });
+        ToolResult::text(format!("opened {url} in new tab {new_tab_id}")).with_structured(json!({
+            "status": "ok",
+            "target_id": target_id,
+            "tab_id": new_tab_id,
+            "url": url,
+        }))
     }
 }
 
