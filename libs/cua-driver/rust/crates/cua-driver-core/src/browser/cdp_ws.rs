@@ -78,6 +78,10 @@ const EXISTING_PROFILE_METHODS: &[&str] = &[
     "Runtime.evaluate",
     "Target.activateTarget",
     "Target.attachToTarget",
+    // browser_open_tab creates a blank tab and closes only that new target
+    // on refusal. No raw CDP tool or caller-controlled target options.
+    "Target.closeTarget",
+    "Target.createTarget",
     "Target.detachFromTarget",
     "Target.getTargetInfo",
     "Target.getTargets",

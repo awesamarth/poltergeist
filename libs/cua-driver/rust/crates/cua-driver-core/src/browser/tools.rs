@@ -1795,55 +1795,111 @@ impl Tool for BrowserOpenTabTool {
             Err(refusal) => return refusal.to_tool_result(),
         };
 
-        let created = match validated
-            .conn
-            .call(None, "Target.createTarget", json!({ "url": url, "background": false }))
+        let Some(bound_window) = validated.record.cdp_window_id else {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "opening a tab requires a browser with an exactly correlated CDP window",
+            )
+            .to_tool_result();
+        };
+
+        // Chromium chooses the window. Don't load the requested URL until the
+        // window is proven; a failed check must not navigate the wrong window.
+        let conn = &validated.conn;
+        let created = match conn
+            .call(
+                None,
+                "Target.createTarget",
+                json!({ "url": "about:blank", "background": false }),
+            )
             .await
         {
             Ok(v) => v,
-            Err(e) => return ToolResult::error(format!("Target.createTarget failed: {e}")),
+            Err(e) => return ToolResult::error(format!("could not create a new tab: {e}")),
         };
-        let Some(cdp_target_id) = created.get("targetId").and_then(Value::as_str).map(str::to_owned)
-        else {
+        let Some(cdp_target_id) = created.get("targetId").and_then(Value::as_str) else {
             return ToolResult::error("Target.createTarget returned no targetId");
         };
 
-        // Chromium opens it in the profile's last active window: prove it is this one.
-        let window = validated
-            .conn
-            .call(None, "Browser.getWindowForTarget", json!({ "targetId": cdp_target_id }))
+        let close_created = || async {
+            match conn
+                .call(
+                    None,
+                    "Target.closeTarget",
+                    json!({ "targetId": cdp_target_id }),
+                )
+                .await
+            {
+                Ok(result) if result.get("success").and_then(Value::as_bool) == Some(true) => {
+                    "the new tab was closed"
+                }
+                _ => "the new tab could not be confirmed closed",
+            }
+        };
+        let window = conn
+            .call(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": cdp_target_id }),
+            )
             .await
             .ok()
             .and_then(|w| w.get("windowId").and_then(Value::as_i64));
-        if window.is_none() || window != validated.record.cdp_window_id {
-            let _ = validated
-                .conn
-                .call(None, "Target.closeTarget", json!({ "targetId": cdp_target_id }))
-                .await;
+        if window != Some(bound_window) {
+            let cleanup = close_created().await;
             return BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the browser opened the new tab in another window (its last active one); the tab was \
-                 closed again. Bind the browser's frontmost window and retry.",
+                format!("could not prove the new blank tab was in the bound window; {cleanup}. Bind the browser's selected window and retry."),
             )
             .to_tool_result();
+        }
+
+        let cdp_session = match self.engine.attach(conn, cdp_target_id).await {
+            Ok(s) => s,
+            Err(refusal) => {
+                let cleanup = close_created().await;
+                return ToolResult::error(format!(
+                    "could not attach to the new tab; {cleanup}: {}",
+                    refusal.message
+                ));
+            }
+        };
+        let navigation_error = match conn
+            .call(Some(&cdp_session), "Page.navigate", json!({ "url": url }))
+            .await
+        {
+            Ok(result) => result
+                .get("errorText")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(error) = navigation_error {
+            let cleanup = close_created().await;
+            return ToolResult::error(format!(
+                "navigation in the new tab failed; {cleanup}: {error}"
+            ));
         }
 
         let new_tab_id = self.engine.store.mint_tab_id();
         let record = super::store::TabRecord {
             tab_id: new_tab_id.clone(),
-            cdp_target_id: cdp_target_id.clone(),
+            cdp_target_id: cdp_target_id.to_owned(),
             title: String::new(),
             url: url.clone(),
-            active: Some(true),
+            active: None,
             generation: validated.record.generation,
             snapshots: std::collections::HashMap::new(),
         };
-        self.engine.store.update_target(&session, &target_id, |rec| {
-            for tab in rec.tabs.values_mut() {
-                tab.active = Some(false);
-            }
-            rec.tabs.insert(new_tab_id.clone(), record);
-        });
+        self.engine
+            .store
+            .update_target(&session, &target_id, |rec| {
+                // A window's selected tab can change independently of the binding.
+                for tab in rec.tabs.values_mut() {
+                    tab.active = None;
+                }
+                rec.tabs.insert(new_tab_id.clone(), record);
+            });
         ToolResult::text(format!("opened {url} in new tab {new_tab_id}")).with_structured(json!({
             "status": "ok",
             "target_id": target_id,

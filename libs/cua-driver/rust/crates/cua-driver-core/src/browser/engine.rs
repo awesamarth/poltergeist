@@ -1574,7 +1574,7 @@ impl BrowserEngine {
     }
 
     /// Attach (flattened) to a tab's target and return the CDP session id.
-    async fn attach(
+    pub(crate) async fn attach(
         &self,
         conn: &CdpConnection,
         cdp_target_id: &str,
