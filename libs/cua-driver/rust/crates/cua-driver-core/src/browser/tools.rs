@@ -1945,6 +1945,7 @@ impl BrowserClickTool {
                     "ref": schema_ref(),
                     "x": { "type": "number", "description": "Viewport x (CSS px) — alternative to ref." },
                     "y": { "type": "number", "description": "Viewport y (CSS px) — alternative to ref." },
+                    "viewport_width": { "type": "number", "description": "x/y are in a unit whose viewport is this wide (e.g. screen points); they are scaled to CSS px." },
                     "delivery_mode": schema_delivery_mode(),
                     "input_route": {
                         "type": "string",
@@ -2277,7 +2278,22 @@ impl BrowserClickTool {
         // A ref's point must hit-test to the ref, or the event lands elsewhere.
         let (x, y) = match (backend_node_id, coords) {
             (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
-            (None, Some(pt)) => pt,
+            (None, Some(pt)) => match args.opt_f64("viewport_width").filter(|w| *w > 0.0) {
+                // x/y measured in another unit (screen points from the window's accessibility
+                // tree): scale by the tab's CSS viewport width, so page zoom doesn't move the click.
+                Some(width) => {
+                    let metrics = conn
+                        .call(Some(cdp), "Page.getLayoutMetrics", json!({}))
+                        .await
+                        .map_err(|_| BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, "Page.getLayoutMetrics failed"))?;
+                    let css_width = metrics["cssLayoutViewport"]["clientWidth"]
+                        .as_f64()
+                        .filter(|w| *w > 0.0)
+                        .ok_or_else(|| BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, "the tab reported no viewport width"))?;
+                    (pt.0 * css_width / width, pt.1 * css_width / width)
+                }
+                None => pt,
+            },
             (None, None) => unreachable!("validated above"),
         };
 
