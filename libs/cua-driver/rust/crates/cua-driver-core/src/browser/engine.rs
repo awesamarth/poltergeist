@@ -2826,14 +2826,23 @@ impl BrowserEngine {
             );
         } else {
             for (index, identity) in identities.into_iter().enumerate() {
-                let ax = conn
+                let ax = match conn
                     .call(
                         Some(cdp_session),
                         "Accessibility.getFullAXTree",
                         json!({ "frameId": identity.frame_id }),
                     )
                     .await
-                    .map_err(|error| route_err("Accessibility.getFullAXTree failed", error))?;
+                {
+                    Ok(ax) => ax,
+                    // An iframe can go away between reading the frame tree and reading its
+                    // accessibility tree (loading pages add and remove iframes). The rest of the
+                    // page is still there: leave that frame out instead of failing the snapshot.
+                    Err(error) if index > 0 && error.to_string().contains("not found") => continue,
+                    Err(error) => {
+                        return Err(route_err("Accessibility.getFullAXTree failed", error))
+                    }
+                };
                 let kind = if oopif_target_id.is_some() {
                     FrameKind::Oopif
                 } else if index == 0 {
