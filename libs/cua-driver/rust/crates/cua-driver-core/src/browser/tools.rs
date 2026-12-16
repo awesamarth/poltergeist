@@ -2891,8 +2891,9 @@ impl BrowserTypeTool {
                 typing an empty string. On a single-line input, a trailing newline \
                 is pressed as a real Enter (key, code, keyCode 13) after the text and \
                 the result reports enter_pressed; a textarea or contenteditable keeps \
-                it as content. Pass a ref to an editable element from the \
-                latest snapshot. A ref is required; heuristic bindings are refused."
+                it as content. Pass a ref to an editable element from a recent \
+                snapshot, or `at`: a point in the tab's viewport (the element there must be \
+                editable; no snapshot needed). Heuristic bindings are refused."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -2902,6 +2903,19 @@ impl BrowserTypeTool {
                     "session": schema_session(),
                     "text": { "type": "string", "description": "Text to type. End it with \\n to press Enter after the text on a single-line input." },
                     "ref": schema_ref(),
+                    "at": {
+                        "type": "object",
+                        "description": "Instead of ref: the editable element at this point of the tab's viewport. \
+                            x and y in CSS pixels, or in any unit when viewport_width gives the viewport's \
+                            width in that unit (for example screen points from an accessibility frame). \
+                            The main frame only; a point over an iframe or a non-editable element is refused.",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "viewport_width": { "type": "number" }
+                        },
+                        "required": ["x", "y"]
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["insert_text", "keystrokes"],
@@ -2918,7 +2932,7 @@ impl BrowserTypeTool {
                             framework state stays consistent."
                     },
                 },
-                "required": ["target_id", "tab_id", "ref", "text"],
+                "required": ["target_id", "tab_id", "text"],
                 "additionalProperties": true
             }),
             read_only: false,
@@ -2997,20 +3011,29 @@ impl BrowserTypeTool {
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
 
-        let ext_ref = match args.require_str("ref") {
-            Ok(value) => value,
-            Err(error) => return Ok(error),
+        let entry = match (args.opt_str("ref"), args.get("at")) {
+            (Some(ext_ref), _) => {
+                let entry = self
+                    .engine
+                    .store
+                    .resolve_ref(&session, &target_id, &tab_id, &ext_ref)?;
+                if entry.semantic && !entry.actions.contains(&BrowserActionKind::Type) {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserActionUnavailable,
+                        format!("semantic ref {ext_ref} does not declare the type action"),
+                    ));
+                }
+                entry
+            }
+            (None, Some(at)) => {
+                let (Some(x), Some(y)) = (at.get("x").and_then(Value::as_f64), at.get("y").and_then(Value::as_f64)) else {
+                    return Ok(ToolResult::error("at needs numeric x and y"));
+                };
+                let width = at.get("viewport_width").and_then(Value::as_f64);
+                self.engine.editable_at(&validated, x, y, width).await?
+            }
+            (None, None) => return Ok(ToolResult::error("pass ref or at")),
         };
-        let entry = self
-            .engine
-            .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)?;
-        if entry.semantic && !entry.actions.contains(&BrowserActionKind::Type) {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                format!("semantic ref {ext_ref} does not declare the type action"),
-            ));
-        }
         // Re-prove the ref's frame identity; typing routes to the frame's
         // own session (tab, or the contained OOPIF child session).
         let cdp_session = self
@@ -3120,9 +3143,11 @@ impl BrowserTypeTool {
 
         // A field that already holds the text would read back the same whether
         // or not this call typed it, so only an absent text can be confirmed.
-        let read_back = !submit_enter
-            && !text.is_empty()
+        // With a trailing Enter the field is read before Enter is pressed (after it, the page may be
+        // submitting and the field gone): text that didn't land is not submitted.
+        let read_back = !text.is_empty()
             && typed_text_present(conn, cdp, &object_id, &text).await == Some(false);
+        let mut before_enter: Option<bool> = None;
 
         // Give the recording a visual target before text delivery. Keep this
         // best-effort: editability/input semantics never depend on the overlay.
@@ -3218,8 +3243,13 @@ impl BrowserTypeTool {
             };
             let inserted = call.is_ok();
             if inserted && submit_enter {
-                if let Err(error) = press_enter(conn, cdp, &mut enter).await {
-                    call = Err(error);
+                if read_back {
+                    before_enter = typed_text_present(conn, cdp, &object_id, &text).await;
+                }
+                if before_enter != Some(false) {
+                    if let Err(error) = press_enter(conn, cdp, &mut enter).await {
+                        call = Err(error);
+                    }
                 }
             }
             if emulate_focus {
@@ -3419,7 +3449,10 @@ impl BrowserTypeTool {
                 delivered += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
-            if result.is_ok() && submit_enter {
+            if result.is_ok() && submit_enter && read_back {
+                before_enter = typed_text_present(conn, cdp, &object_id, &text).await;
+            }
+            if result.is_ok() && submit_enter && before_enter != Some(false) {
                 if let Err(error) = press_enter(conn, cdp, &mut enter).await {
                     result = Err(error);
                 }
@@ -3442,7 +3475,11 @@ impl BrowserTypeTool {
         // text landed without a separate page read. Not after Enter: the page
         // may already be submitting, and the field may be gone or cleared.
         let text_present = if typed.is_ok() && read_back {
-            typed_text_present(conn, cdp, &object_id, &text).await
+            if submit_enter {
+                before_enter
+            } else {
+                typed_text_present(conn, cdp, &object_id, &text).await
+            }
         } else {
             None
         };
@@ -3465,7 +3502,7 @@ impl BrowserTypeTool {
                 "status": "ok",
                 "target_id": target_id,
                 "tab_id": tab_id,
-                "ref": ext_ref,
+                "ref": args.opt_str("ref"),
                 "frame": entry.frame.kind.as_str(),
                 "mode": mode,
                 "chars": requested_chars,

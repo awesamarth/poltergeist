@@ -429,6 +429,29 @@ impl BrowserStore {
             })
     }
 
+    /// Snapshots kept per tab. A newer read does not retire the refs of the ones before it: every
+    /// mutation re-proves the ref's frame/document identity and node liveness before touching it, so an
+    /// older ref to a node still on the same document stays safe. Retiring them on every read made a
+    /// caller's own background read (or a second client's) refuse its next action as stale.
+    pub const SNAPSHOTS_KEPT: usize = 8;
+
+    /// Store a new snapshot for a tab, keeping the most recent [`Self::SNAPSHOTS_KEPT`].
+    pub fn keep_snapshot(snapshots: &mut HashMap<u64, SnapshotRecord>, record: SnapshotRecord) {
+        // Older snapshots keep their refs (each is re-proven before use), not their continuations:
+        // paging through an outdated listing would mix two versions of the page.
+        for older in snapshots.values_mut() {
+            older.continuations.clear();
+        }
+        snapshots.insert(record.id, record);
+        if snapshots.len() > Self::SNAPSHOTS_KEPT {
+            let mut ids: Vec<u64> = snapshots.keys().copied().collect();
+            ids.sort_unstable();
+            for id in &ids[..ids.len() - Self::SNAPSHOTS_KEPT] {
+                snapshots.remove(id);
+            }
+        }
+    }
+
     /// Drop every snapshot of one tab (navigation invalidates refs).
     pub fn invalidate_tab_snapshots(&self, session: &str, target_id: &str, tab_id: &str) {
         self.update_target(session, target_id, |rec| {

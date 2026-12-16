@@ -58,7 +58,7 @@ use super::semantic::{
     SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
-    format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
+    format_ref, BrowserActionKind, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
     SemanticContinuation, SemanticScope, SnapshotRecord, TabRecord, TargetRecord,
 };
 use super::types::{
@@ -2334,6 +2334,68 @@ impl BrowserEngine {
         Ok(out)
     }
 
+    /// The element at a point of the tab's viewport, as a main-frame ref entry for typing (not stored).
+    /// `viewport_width`: the viewport's width in the units of x and y (CSS pixels when absent). The
+    /// caller still checks that the element is editable and focused; the frame identity is re-proven
+    /// like any ref's.
+    pub(crate) async fn editable_at(
+        &self,
+        validated: &ValidatedTab,
+        x: f64,
+        y: f64,
+        viewport_width: Option<f64>,
+    ) -> Result<RefEntry, BrowserRefusal> {
+        let conn = &validated.conn;
+        let cdp = validated.cdp_session.as_str();
+        let (mut x, mut y) = (x, y);
+        if let Some(width) = viewport_width.filter(|w| *w > 0.0) {
+            let metrics = conn
+                .call(Some(cdp), "Page.getLayoutMetrics", json!({}))
+                .await
+                .map_err(|error| route_err("Page.getLayoutMetrics failed", error))?;
+            let css_width = metrics["cssLayoutViewport"]["clientWidth"]
+                .as_f64()
+                .filter(|w| *w > 0.0)
+                .ok_or_else(|| refuse(BrowserRefusalCode::BrowserRouteUnavailable, "the tab reported no viewport width"))?;
+            let scale = css_width / width;
+            x *= scale;
+            y *= scale;
+        }
+        let hit = conn
+            .call(
+                Some(cdp),
+                "DOM.getNodeForLocation",
+                json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }),
+            )
+            .await
+            .map_err(|_| refuse(BrowserRefusalCode::BrowserActionUnavailable, "no element at that point of the page"))?;
+        let backend_node_id = hit["backendNodeId"]
+            .as_i64()
+            .ok_or_else(|| refuse(BrowserRefusalCode::BrowserActionUnavailable, "no element at that point of the page"))?;
+        let frame = match self.local_frame_tree(conn, cdp).await {
+            Ok(tree) => {
+                if hit["frameId"].as_str().is_some_and(|frame| frame != tree.main_frame_id) {
+                    return Err(refuse(
+                        BrowserRefusalCode::BrowserActionUnavailable,
+                        "that point is inside an iframe; read the page and pass a ref",
+                    ));
+                }
+                FrameRef { kind: FrameKind::Main, oopif_target_id: None, identity: Some(tree.main_identity()) }
+            }
+            Err(FrameTreeError::Unsupported) => FrameRef::main_unproven(),
+            Err(FrameTreeError::Failed(error)) => return Err(route_err("Page.getFrameTree failed", error)),
+        };
+        Ok(RefEntry {
+            backend_node_id,
+            node_name: String::new(),
+            label: None,
+            actions: vec![BrowserActionKind::Type],
+            visibility: Some(BrowserVisibility::InViewport),
+            semantic: true,
+            frame,
+        })
+    }
+
     /// Re-prove a ref's frame/document identity and return the CDP
     /// session its `backendNodeId` is valid in. Called after
     /// [`Self::revalidate_for_mutation`], before the ref is touched.
@@ -2751,14 +2813,12 @@ impl BrowserEngine {
             listed.push((format_ref(snapshot_id, idx), entry.clone()));
             refs.insert(idx, entry);
         }
-        // A new snapshot supersedes prior ones for the tab: only the
-        // latest namespace stays resolvable, so refs can never mix
-        // across snapshots of a mutating page.
+        // Recent snapshots stay resolvable (BrowserStore::keep_snapshot): each ref is re-proven
+        // against the live document and node before any action.
         self.store.update_target(session, target_id, |rec| {
             if let Some(tab) = rec.tabs.get_mut(tab_id) {
-                tab.snapshots.clear();
-                tab.snapshots.insert(
-                    snapshot_id,
+                BrowserStore::keep_snapshot(
+                    &mut tab.snapshots,
                     SnapshotRecord {
                         id: snapshot_id,
                         generation: record.generation,
@@ -3329,9 +3389,8 @@ impl BrowserEngine {
                             },
                         );
                     }
-                    stored_tab.snapshots.clear();
-                    stored_tab.snapshots.insert(
-                        snapshot_id,
+                    BrowserStore::keep_snapshot(
+                        &mut stored_tab.snapshots,
                         SnapshotRecord {
                             id: snapshot_id,
                             generation: record.generation,

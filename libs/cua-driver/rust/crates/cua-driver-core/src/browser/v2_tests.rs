@@ -5343,8 +5343,10 @@ async fn typing_reads_the_field_back_to_set_its_effect() {
         // A field that already held the text proves nothing afterwards.
         ("hi", vec![json!(true)], "unverifiable", 1),
         ("hi", vec![Value::Null], "unverifiable", 1),
-        // After Enter the page may be submitting, so nothing is read.
-        ("hi\n", vec![json!(false), json!(true)], "unverifiable", 0),
+        // With a trailing Enter the field is read before Enter (after it the page may be
+        // submitting); text that didn't land is not submitted.
+        ("hi\n", vec![json!(false), json!(true)], "confirmed", 2),
+        ("hi\n", vec![json!(false), json!(false)], "suspected_noop", 2),
     ];
     for (text, reads, effect, read_count) in cases {
         let f = fixture().await;
