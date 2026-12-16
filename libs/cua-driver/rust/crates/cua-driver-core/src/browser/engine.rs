@@ -1796,8 +1796,14 @@ impl BrowserEngine {
         // Tabs = page targets living in the bound CDP window. Selection is a
         // separate proof from native-window correlation: a representative CDP
         // target is only a window handle and must never be reported as active.
-        let selected_cdp_target_id =
+        let mut selected_cdp_target_id =
             selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
+        if selected_cdp_target_id.is_none() && quality == BindingQuality::Exact {
+            if let Some(window) = candidate.cdp_window_id {
+                selected_cdp_target_id =
+                    visible_title_match(&conn, &native.title, &candidates, window).await;
+            }
+        }
         let mut tabs = IndexMap::new();
         for c in candidates.iter().filter(|c| match candidate.cdp_window_id {
             Some(window_id) => c.cdp_window_id == Some(window_id),
@@ -3405,6 +3411,110 @@ impl BrowserEngine {
             });
         Ok(outcome)
     }
+}
+
+/// Same-title tabs (even identical URLs) cannot be distinguished by the native
+/// window title. Probe only those contenders in this already-bound window.
+/// Never activate a page. Unreadable, missing or multiple winners prove nothing.
+async fn visible_title_match<'a>(
+    conn: &CdpConnection,
+    title: &str,
+    candidates: &'a [CdpWindowCandidate],
+    window: i64,
+) -> Option<&'a str> {
+    use futures_util::future::join_all;
+
+    let contenders: Vec<_> = candidates
+        .iter()
+        .filter(|c| {
+            c.cdp_window_id == Some(window) && super::binding::title_matches(title, &c.title)
+        })
+        .collect();
+    if contenders.len() < 2 {
+        return None;
+    }
+    let mut selected = None;
+    for chunk in contenders.chunks(4) {
+        let results = join_all(chunk.iter().map(|c| probe_tab_visibility(conn, c))).await;
+        for (c, visible) in chunk.iter().zip(results) {
+            if visible? && selected.replace(c.cdp_target_id.as_str()).is_some() {
+                return None;
+            }
+        }
+    }
+    selected
+}
+
+/// Temporary, read-only CDP attachment. Don't install dialog listeners or use
+/// page-world JS to decide which tab a later mutation may target.
+async fn probe_tab_visibility(conn: &CdpConnection, tab: &CdpWindowCandidate) -> Option<bool> {
+    use std::time::Duration;
+    const LIMIT: Duration = Duration::from_millis(500);
+    if !tab.url.starts_with("https://") && !tab.url.starts_with("http://") {
+        return None;
+    }
+    let context = crate::tool::current_dispatch_authorization_context();
+    let manifest = context.as_deref().and_then(|c| c.capability_manifest());
+    if let Some(m) = manifest {
+        authorize_live_browser_origin(Some(m), &tab.url).ok()?;
+    }
+    let attached = conn
+        .call_with_timeout(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": tab.cdp_target_id, "flatten": true }),
+            LIMIT,
+        )
+        .await
+        .ok()?;
+    let session = attached.get("sessionId")?.as_str()?;
+    let read = async {
+        let tree = conn
+            .call(Some(session), "Page.getFrameTree", json!({}))
+            .await
+            .ok()?;
+        let frame = tree.pointer("/frameTree/frame")?;
+        if frame.get("url")?.as_str()?.split('#').next() != tab.url.split('#').next() {
+            return None;
+        }
+        let world = conn
+            .call(
+                Some(session),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame.get("id")?.as_str()?, "worldName": "cua-tab-visibility"
+                }),
+            )
+            .await
+            .ok()?;
+        let result = conn
+            .call(
+                Some(session),
+                "Runtime.evaluate",
+                json!({
+                    "contextId": world.get("executionContextId")?.as_i64()?,
+                    "expression": "document.visibilityState",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()?;
+        match result.pointer("/result/value")?.as_str()? {
+            "visible" => Some(true),
+            "hidden" => Some(false),
+            _ => None,
+        }
+    };
+    let visible = tokio::time::timeout(LIMIT, read).await.ok().flatten();
+    let _ = conn
+        .call_with_timeout(
+            None,
+            "Target.detachFromTarget",
+            json!({ "sessionId": session }),
+            LIMIT,
+        )
+        .await;
+    visible
 }
 
 async fn tab_visibility_proven(conn: &CdpConnection, cdp_session: &str) -> bool {

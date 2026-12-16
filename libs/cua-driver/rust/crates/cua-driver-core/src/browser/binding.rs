@@ -93,7 +93,7 @@ pub fn cardinality_exact_candidate(
 /// "Linux for M4 Macs with Vulkan 1…ty Linux Release | Hacker News"), and
 /// then matches when it starts with the part before the ellipsis and ends
 /// with the part after it.
-fn title_matches(native_title: &str, candidate_title: &str) -> bool {
+pub(super) fn title_matches(native_title: &str, candidate_title: &str) -> bool {
     !candidate_title.is_empty()
         && (native_title.contains(candidate_title)
             || elided_title_matches(native_title, candidate_title))

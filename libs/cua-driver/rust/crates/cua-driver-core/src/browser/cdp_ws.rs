@@ -69,6 +69,8 @@ const EXISTING_PROFILE_METHODS: &[&str] = &[
     "Input.insertText",
     "Page.bringToFront",
     "Page.captureScreenshot",
+    // Read the selected-tab visibility bit in a world the page cannot monkey-patch.
+    "Page.createIsolatedWorld",
     "Page.enable",
     "Page.getFrameTree",
     "Page.getLayoutMetrics",
