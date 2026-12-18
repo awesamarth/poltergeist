@@ -984,7 +984,7 @@ unsafe fn walk_element(
     // Web text runs are most of a page (2129 of 3309 nodes on a Wikipedia
     // article) and Chromium gives every one the same two actions and no title
     // element: skip both round trips for them (jevdrive fork).
-    let web_text = in_web_content && role == "AXStaticText" && cua_driver_core::jevd::cut("webtext");
+    let web_text = in_web_content && role == "AXStaticText";
     let advertised = layout_group_actions(
         &role,
         named,

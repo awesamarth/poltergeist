@@ -717,6 +717,11 @@ impl GetBrowserStateTool {
                     "target_id": schema_target_id(),
                     "tab_id": schema_tab_id(),
                     "session": schema_session(),
+                    "watch": {
+                        "type": "string",
+                        "enum": ["mark"],
+                        "description": "Snapshot mode only (jevdrive fork). \"mark\": no snapshot; return the tab's URL and how its page changed since the previous mark (DOM mutations, layout shifts, scrolls, resizes; open shadow roots included, iframe documents not), then start counting again. `fresh: true` means nothing was counting before this call (counts unknown)."
+                    },
                     "snapshot_format": {
                         "type": "string",
                         "enum": ["dom_refs_v1", "semantic_v2"],
@@ -885,6 +890,22 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            if let Some(watch) = args.opt_str("watch") {
+                if watch != "mark" {
+                    return invalid_browser_state_arguments("watch must be \"mark\"");
+                }
+                return match self.engine.watch_mark(&session, &target_id, &tab_id).await {
+                    Ok(mark) => ToolResult::text(format!("change mark for {tab_id}: {mark}"))
+                        .with_structured(json!({
+                            "status": "ok",
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "url": mark.get("url").cloned().unwrap_or(Value::Null),
+                            "watch": mark,
+                        })),
+                    Err(refusal) => refusal.to_tool_result(),
+                };
+            }
             if screenshot_options_present(&args) && !include_screenshot {
                 return invalid_browser_state_arguments(
                     "screenshot_format, screenshot_quality, max_image_dimension, and \
@@ -2310,11 +2331,7 @@ impl BrowserClickTool {
             let key = uuid::Uuid::new_v4().to_string();
             // jevdrive fork: no click readback (a baseline read, then up to
             // 400 ms of polling); the caller re-reads the page anyway.
-            let before = if crate::jevd::cut("clickread") {
-                None
-            } else {
-                read_dom_click_state(conn, cdp, &object_id, &key, true).await
-            };
+            let before: Option<DomClickRead> = None;
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -2442,29 +2459,11 @@ impl BrowserClickTool {
         // A ref-targeted trusted click gets the same bounded target readback
         // as the dom_event route, so a press that misses its target is not
         // reported like one that toggled it. Coordinate clicks have no node.
-        let readback_object = match backend_node_id {
-            Some(backend) => conn
-                .call(
-                    Some(cdp),
-                    "DOM.resolveNode",
-                    json!({ "backendNodeId": backend }),
-                )
-                .await
-                .ok()
-                .and_then(|resolved| {
-                    resolved
-                        .pointer("/object/objectId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }),
-            None => None,
-        };
-        let key = uuid::Uuid::new_v4().to_string();
-        let before = match readback_object.as_deref() {
-            Some(_) if crate::jevd::cut("clickread") => None,
-            Some(object_id) => read_dom_click_state(conn, cdp, object_id, &key, true).await,
-            None => None,
-        };
+        // jevdrive fork: no target readback (resolveNode, a baseline read and
+        // up to 400 ms of polling after the click); the caller re-reads.
+        let readback_object: Option<String> = None;
+        let key = String::new();
+        let before: Option<DomClickRead> = None;
         let ref_targeted = backend_node_id.is_some();
 
         if let Err(error) = conn

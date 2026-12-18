@@ -46,7 +46,7 @@ use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
 use super::mutation::{MutationGates, MutationKey};
 use super::platform::{
-    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
+    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform,
     BrowserVisualActionKind,
 };
 use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
@@ -356,18 +356,74 @@ fn endpoint_access_class(
     }
 }
 
+/// Installs the page change counter once per document (idempotent).
+const WATCH_INSTALL_JS: &str = r#"(() => {
+  const K = Symbol.for("jevdrive.watch");
+  if (window[K]) return;
+  const w = { changes: 0, last: performance.now(), roots: new WeakSet() };
+  Object.defineProperty(window, K, { value: w });
+  const bump = () => { w.changes++; w.last = performance.now(); };
+  const mo = new MutationObserver(bump);
+  const watchRoot = (root) => {
+    if (w.roots.has(root)) return;
+    w.roots.add(root);
+    mo.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+  };
+  w.scan = () => {
+    const walk = (root) => {
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) { watchRoot(el.shadowRoot); walk(el.shadowRoot); }
+      }
+    };
+    walk(document);
+  };
+  watchRoot(document);
+  try {
+    new PerformanceObserver((list) => { if (list.getEntries().length) bump(); })
+      .observe({ type: "layout-shift", buffered: true });
+  } catch (_) {}
+  addEventListener("scroll", bump, { capture: true, passive: true });
+  addEventListener("resize", bump, { passive: true });
+})()"#;
+
+/// Counts since the previous mark, then starts counting again.
+const WATCH_MARK_JS: &str = r#"(() => {
+  const K = Symbol.for("jevdrive.watch");
+  let w = window[K];
+  const fresh = !w;
+  if (fresh) {
+    __INSTALL__;
+    w = window[K];
+    w.scan();
+  } else if (w.changes) {
+    w.scan();
+  }
+  const out = {
+    fresh,
+    changes: fresh ? null : w.changes,
+    quiet_ms: fresh ? null : Math.round(performance.now() - w.last),
+    url: location.href,
+    ready: document.readyState,
+  };
+  w.changes = 0;
+  return out;
+})()"#;
+
 /// Everything revalidation proves before a mutation proceeds.
 pub(crate) struct ValidatedTab {
     pub conn: Arc<CdpConnection>,
     pub record: TargetRecord,
     pub tab: TabRecord,
     /// Live native metadata from this mutation's revalidation, rather than
-    /// the bind-time geometry retained in `record`.
+    /// the bind-time geometry retained in `record`. Proven on every
+    /// revalidation; nothing reads it since the cursor visualization went.
+    #[allow(dead_code)]
     pub native: NativeWindowInfo,
     /// Flattened CDP session id attached to the tab's target.
     pub cdp_session: String,
 }
 
+#[cfg(test)]
 fn viewport_point_to_screen(
     native: Rect,
     metrics: &Value,
@@ -1607,6 +1663,49 @@ impl BrowserEngine {
         Ok(cdp_session)
     }
 
+    /// jevdrive fork: how the tab's page changed since the previous mark.
+    /// The first mark on a document installs the change counter and reports
+    /// `fresh: true` (nothing was counting); `quiet_ms` counts from the later
+    /// of the install and the last change. Runtime.evaluate only: the
+    /// personal-profile CDP allowlist refuses new-document scripts.
+    pub(crate) async fn watch_mark(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        let record = self.store.get_target(session, target_id)?;
+        let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
+            refuse(
+                BrowserRefusalCode::BrowserTabNotFound,
+                format!("tab {tab_id} is not known for target {target_id}"),
+            )
+        })?;
+        let conn = self.connection_for_record(session, &record).await?;
+        let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
+        let reply = conn
+            .call(
+                Some(&cdp_session),
+                "Runtime.evaluate",
+                json!({
+                    "expression": WATCH_MARK_JS.replace("__INSTALL__", WATCH_INSTALL_JS),
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(|e| route_err("Runtime.evaluate failed", e))?;
+        reply
+            .pointer("/result/value")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| {
+                refuse(
+                    BrowserRefusalCode::BrowserTabNotFound,
+                    format!("the page in {tab_id} did not answer the change mark"),
+                )
+            })
+    }
+
     /// Chromium reports a JavaScript dialog only to sessions that enabled the
     /// Page domain before it opened, so the first session attached to a tab
     /// subscribes on behalf of every later caller; tab sessions stay attached
@@ -2199,51 +2298,9 @@ impl BrowserEngine {
         viewport_y: f64,
         kind: BrowserVisualActionKind,
     ) {
-        // jevdrive fork: jevdrive never shows the agent cursor; skip the two
-        // page round trips that only position it.
-        if crate::jevd::cut("visualize") {
-            return;
-        }
-        // `document.visibilityState` distinguishes the selected tab without
-        // focusing its native window or invoking any CDP activation command.
-        // Treat an unavailable or malformed proof as inactive: omitting
-        // feedback is safer than drawing a cursor over another tab.
-        let tab_is_active = tab_visibility_proven(&validated.conn, &validated.cdp_session).await;
-
-        let screen_point = if cdp_session == validated.cdp_session {
-            validated
-                .conn
-                .call(Some(cdp_session), "Page.getLayoutMetrics", json!({}))
-                .await
-                .ok()
-                .and_then(|metrics| {
-                    viewport_point_to_screen(
-                        validated.native.bounds,
-                        &metrics,
-                        viewport_x,
-                        viewport_y,
-                    )
-                })
-        } else {
-            // Child-frame coordinates are not necessarily in the top-level
-            // viewport. Still update active-tab gating, but do not guess a
-            // pointer position.
-            None
-        };
-        let (screen_x, screen_y) = screen_point
-            .map(|(x, y)| (Some(x), Some(y)))
-            .unwrap_or((None, None));
-        self.platform
-            .visualize_browser_action(BrowserVisualAction {
-                session: session.to_owned(),
-                window_id: validated.native.window_id,
-                cdp_target_id: validated.tab.cdp_target_id.clone(),
-                tab_is_active,
-                screen_x,
-                screen_y,
-                kind,
-            })
-            .await;
+        // jevdrive fork: jevdrive never shows the agent cursor, so nothing is
+        // positioned (upstream spent two page round trips per action here).
+        let _ = (session, validated, cdp_session, viewport_x, viewport_y, kind);
     }
 
     /// Serialize the full revalidate-dispatch-verify interval by the real CDP

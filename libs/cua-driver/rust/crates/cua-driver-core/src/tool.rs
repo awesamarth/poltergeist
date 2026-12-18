@@ -3037,23 +3037,8 @@ impl ToolRegistry {
                 }));
             }
         }
-        if result.is_error != Some(true) && !crate::jevd::cut("validate") {
-            if let Some(structured) = result.structured_content.clone() {
-                if let Err(error) =
-                    cua_driver_contract::validate_success_output(resolved_name, structured)
-                {
-                    result = ToolResult::error(format!(
-                        "internal typed output mismatch for {resolved_name}: {error}; the tool may have executed. Verify state before retrying."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "code": "typed_output_mismatch",
-                        "execution_state": "unknown",
-                        "tool": resolved_name,
-                        "detail": error,
-                    }));
-                }
-            }
-        }
+        // jevdrive fork: success payloads are not re-validated against their
+        // schema on every call (a clone + typed deserialize of up to ~1 MB).
         // Use the original name for downstream code paths below so the
         // exit-code matching and recording paths keep treating the alias
         // as a distinct call site.
@@ -3129,22 +3114,10 @@ impl ToolRegistry {
             && context.mode() == crate::authorization::PermissionMode::Standard
             && context.capability_manifest().is_none()
         {
-            // Standard observation is promptless, but browser observations
-            // still have to attest their live target before dispatch.
-            // jevdrive fork: the tool binds its own target; this extra proof
-            // (lsof, ps, 1+2N CDP calls) only costs time.
-            if browser_target.is_some()
-                && !crate::jevd::cut("attest")
-                && tool
-                    .protected_resource_scope("private_observation", args)
-                    .await
-                    .map_err(crate::consent::ConsentError::ProtectedScope)?
-                    .is_none()
-            {
-                return Err(crate::consent::ConsentError::Provider(
-                    "browser observation did not attest a live top-level origin".to_owned(),
-                ));
-            }
+            // Standard observation is promptless. jevdrive fork: browser
+            // observations are not attested here; the tool binds its own target
+            // (the extra proof cost lsof, ps and 1+2N CDP calls per read).
+            let _ = (browser_target, browser_tab);
             // Whole-display scope discovery is X11-specific on Linux. It is
             // not a grant boundary in standard mode and must not turn routine
             // promptless operation into a pure-Wayland failure.
@@ -8717,7 +8690,6 @@ fn skips_standard_attest(
     adapter_id == "browser_bound_input"
         && context.mode() == crate::authorization::PermissionMode::Standard
         && context.capability_manifest().is_none()
-        && crate::jevd::cut("attest")
 }
 
 fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult {
