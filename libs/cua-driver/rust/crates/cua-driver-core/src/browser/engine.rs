@@ -478,6 +478,77 @@ fn links_expression() -> String {
     LINKS_JS.replace("__LINK_NAME__", LINK_NAME_JS)
 }
 
+// What a coordinate click would press, checked right before it is sent: the
+// element at the point, or the interactive element it sits in, must carry the
+// expected name (and link URL). If the point no longer hits it (the page moved),
+// exactly one visible match elsewhere in the viewport gives the new point.
+// Element identity at dispatch, not page-wide stillness: a page that keeps
+// changing elsewhere doesn't hold the click, a moved or replaced target can't
+// take it.
+const CLICK_TARGET_JS: &str = r#"(x, y, want) => {
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const wantName = norm(want.name).slice(0, 100);
+  const wantHref = want.href || "";
+  const INTERACTIVE = "a[href],button,input,select,textarea,summary,label,option,[onclick],[contenteditable=true]," +
+    ["button", "link", "checkbox", "radio", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch",
+      "combobox", "textbox", "searchbox", "treeitem", "gridcell"].map((r) => `[role=${r}]`).join(",");
+  const up = (e) => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+  const names = (e) => {
+    const out = [e.getAttribute("aria-label"), e.getAttribute("title"), e.getAttribute("alt"), e.getAttribute("placeholder"), e.value, e.innerText, e.textContent];
+    const by = e.getAttribute("aria-labelledby");
+    if (by) out.push(by.split(/\s+/).map((id) => e.getRootNode().getElementById?.(id)?.textContent || "").join(" "));
+    for (const img of e.querySelectorAll?.("img[alt]") || []) out.push(img.alt);
+    if (e.labels) for (const l of e.labels) out.push(l.textContent);
+    return out.map((v) => norm(typeof v === "string" ? v : "")).filter(Boolean);
+  };
+  const isIt = (e) => (!wantHref || (e.matches("a[href]") && e.href === wantHref)) &&
+    // The name, or a short text around it (an icon's label, a count), or most of it (accessibility names
+    // can add CSS-generated text): not a region whose text merely contains it.
+    (!wantName || names(e).some((n) => {
+      n = n.slice(0, 100);
+      return n === wantName || (n.length <= 2 * wantName.length + 20 && n.includes(wantName)) ||
+        (n.length >= 3 && 2 * n.length >= wantName.length && wantName.includes(n));
+    }));
+  // The pressed element is the hit one or an interactive ancestor; never a plain wrapper whose text
+  // merely contains the name.
+  const owner = (hit) => {
+    for (let e = hit, n = 0; e && e.nodeType === 1 && n < 12; e = up(e), n++) {
+      if ((e === hit || e.matches(INTERACTIVE)) && isIt(e)) return e;
+    }
+    return null;
+  };
+  const deepHit = (px, py) => {
+    let e = document.elementFromPoint(px, py);
+    while (e && e.shadowRoot) { const inner = e.shadowRoot.elementFromPoint(px, py); if (!inner || inner === e) break; e = inner; }
+    return e;
+  };
+  const hit = deepHit(x, y);
+  if (hit && owner(hit)) return { status: "ok", hit: true, x, y };
+  const vw = innerWidth, vh = innerHeight;
+  const found = [];
+  const roots = [document];
+  while (roots.length) {
+    for (const e of roots.pop().querySelectorAll("*")) {
+      if (e.shadowRoot) roots.push(e.shadowRoot);
+      if (!e.matches(INTERACTIVE) || !isIt(e)) continue;
+      const r = e.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) found.push({ e, r });
+    }
+  }
+  // Nested matches (a link inside a matching list item) are one target: keep the innermost.
+  const inner = found.filter((f) => !found.some((g) => g !== f && f.e.contains(g.e)));
+  if (inner.length !== 1) return { status: "ok", hit: false, reason: inner.length ? "ambiguous" : "gone", matches: inner.length };
+  const r = inner[0].r;
+  const cx = Math.max(0, Math.min(vw - 1, r.left + r.width / 2)), cy = Math.max(0, Math.min(vh - 1, r.top + r.height / 2));
+  const again = deepHit(cx, cy);
+  if (again && owner(again) && (again === inner[0].e || inner[0].e.contains(again))) return { status: "ok", hit: true, moved: true, x: cx, y: cy };
+  return { status: "ok", hit: false, reason: "covered" };
+}"#;
+
+fn click_target_expression(x: f64, y: f64, expect: &Value) -> String {
+    format!("({})({}, {}, {})", CLICK_TARGET_JS, json!(x), json!(y), expect)
+}
+
 fn reveal_link_expression(name: &str, href: &str) -> String {
     format!(
         "({})({}, {})",
@@ -1774,6 +1845,24 @@ impl BrowserEngine {
             tab_id,
             &links_expression(),
             "links read",
+        )
+        .await
+    }
+
+    /// See [`CLICK_TARGET_JS`]: `{hit, x, y, moved?}` or `{hit:false, reason}`.
+    pub(crate) async fn check_click_target(
+        conn: &CdpConnection,
+        cdp_session: &str,
+        tab_id: &str,
+        point: (f64, f64),
+        expect: &Value,
+    ) -> Result<Value, BrowserRefusal> {
+        Self::evaluate_attached_tab(
+            conn,
+            cdp_session,
+            tab_id,
+            &click_target_expression(point.0, point.1, expect),
+            "click target check",
         )
         .await
     }

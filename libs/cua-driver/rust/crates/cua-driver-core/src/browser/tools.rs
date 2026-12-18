@@ -2116,6 +2116,16 @@ impl BrowserClickTool {
                     "x": { "type": "number", "description": "Viewport x (CSS px) — alternative to ref." },
                     "y": { "type": "number", "description": "Viewport y (CSS px) — alternative to ref." },
                     "viewport_width": { "type": "number", "description": "x/y are in a unit whose viewport is this wide (e.g. screen points); they are scaled to CSS px." },
+                    "expect": {
+                        "type": "object",
+                        "description": "Coordinate clicks: the element the point must press, checked right before dispatch. If it moved, its unique visible match is clicked instead; otherwise nothing is sent (browser_ref_stale).",
+                        "properties": {
+                            "name": { "type": "string", "description": "Its accessible name (visible text, aria-label, title or alt)." },
+                            "href": { "type": "string", "description": "For a link: its exact resolved URL." }
+                        },
+                        "required": ["name"],
+                        "additionalProperties": false
+                    },
                     "delivery_mode": schema_delivery_mode(),
                     "input_route": {
                         "type": "string",
@@ -2448,7 +2458,7 @@ impl BrowserClickTool {
 
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
         // A ref's point must hit-test to the ref, or the event lands elsewhere.
-        let (x, y) = match (backend_node_id, coords) {
+        let (mut x, mut y) = match (backend_node_id, coords) {
             (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
             (None, Some(pt)) => match args.opt_f64("viewport_width").filter(|w| *w > 0.0) {
                 // x/y measured in another unit (screen points from the window's accessibility
@@ -2509,6 +2519,28 @@ impl BrowserClickTool {
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+            }
+        }
+        // A coordinate click with `expect`: the point must still press that element
+        // (after focus emulation, which can draw over it), or nothing is sent.
+        if let (None, Some(expect)) = (backend_node_id, args.get("expect").filter(|e| e.is_object())) {
+            let check = BrowserEngine::check_click_target(conn, cdp, &validated.tab.tab_id, (x, y), expect).await;
+            match check {
+                Ok(v) if v["hit"] == true => {
+                    if let (Some(nx), Some(ny)) = (v["x"].as_f64(), v["y"].as_f64()) {
+                        (x, y) = (nx, ny);
+                    }
+                }
+                Ok(v) => {
+                    let reason = v["reason"].as_str().unwrap_or("gone").to_owned();
+                    let refusal = BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRefStale,
+                        format!("the expected element is not at the click point and not uniquely visible elsewhere ({reason}); nothing was sent"),
+                    )
+                    .with_detail(json!({ "target_check": reason, "matches": v["matches"] }));
+                    return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+                }
+                Err(refusal) => return Err(refuse_in_focus_emulation(conn, cdp, refusal).await),
             }
         }
 
