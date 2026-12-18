@@ -14,7 +14,7 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{copy_string_attrs, ChildrenRead, NodeAttr, NodeAttributes};
+use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
@@ -862,12 +862,11 @@ fn is_off_viewport(rect: Option<[f64; 4]>, [vx, vy, vw, vh]: [f64; 4]) -> bool {
     if right < vx || x > vright || bottom < vy || y > vbottom {
         return true;
     }
-    // Chromium clamps scrolled-out nodes to thin slivers along the viewport edge.
-    (w <= 1.0 || h <= 1.0)
-        && ((x - vx).abs() <= 1.0
-            || (right - vright).abs() <= 1.0
-            || (y - vy).abs() <= 1.0
-            || (bottom - vbottom).abs() <= 1.0)
+    // Chromium draws a node that starts below the viewport as a 1-pt sliver on
+    // its bottom edge. A sliver on the top edge only says the node starts above
+    // the viewport: it can reach down into it (a Wikipedia article's whole page
+    // container, scrolled down), so it is walked.
+    h <= 1.0 && (y - (vbottom - h)).abs() <= 1.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -897,15 +896,12 @@ unsafe fn walk_element(
 
     set_messaging_timeout(element);
 
-    // Once inside a known viewport, leave AXChildren out of the batch so
-    // pruned subtrees never ask for them.
-    let children_read = if matches!(web_content, WebContent::WithinViewport(_)) {
-        ChildrenRead::Deferred
-    } else {
-        children_read_for(in_native_menu)
-    };
+    // Under a native menu subtree the children are deferred until
+    // `may_read_children` decides the menu is open. A pruned web node still gets
+    // its AXChildren in the batch: one array in the same round trip costs less
+    // than a separate read for every node that is kept (HN: +16% the other way).
     let started = Instant::now();
-    let attrs = NodeAttributes::read(element, children_read);
+    let attrs = NodeAttributes::read(element, children_read_for(in_native_menu));
     if let Some(error) = attrs.unanswered_error() {
         if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
             budget.stop_for_app_unresponsive();
@@ -1323,16 +1319,17 @@ mod viewport_tests {
     }
 
     #[test]
-    fn viewport_pruning_rejects_degenerate_rects_at_each_clamped_edge() {
+    fn viewport_pruning_prunes_only_slivers_on_the_bottom_edge() {
+        assert!(is_off_viewport(Some([40.0, 99.0, 20.0, 1.0]), VIEWPORT));
+        assert!(is_off_viewport(Some([40.0, 99.0, 20.0, 0.0]), VIEWPORT));
         for rect in [
+            [40.0, 20.0, 1185.0, 1.0], // starts above, may reach into the viewport
             [11.0, 40.0, 1.0, 20.0],
             [108.0, 40.0, 1.0, 20.0],
-            [40.0, 21.0, 20.0, 1.0],
-            [40.0, 98.0, 20.0, 1.0],
+            [40.0, 60.0, 20.0, 1.0],
         ] {
-            assert!(is_off_viewport(Some(rect), VIEWPORT), "{rect:?}");
+            assert!(!is_off_viewport(Some(rect), VIEWPORT), "{rect:?}");
         }
-        assert!(!is_off_viewport(Some([40.0, 22.0, 20.0, 1.0]), VIEWPORT));
     }
 }
 

@@ -409,14 +409,24 @@ const WATCH_MARK_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+// Also counts the controls drawn inside the viewport: an independent check on a
+// web_viewport_only AX read (fewer controls there means it pruned something visible).
 const LINKS_JS: &str = r#"(() => {
   const links = [];
   const seen = new Set();
   const roots = [document];
-  while (roots.length && links.length < 5000) {
+  const CONTROL = "a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox]";
+  const vw = innerWidth, vh = innerHeight;
+  let controls = 0;
+  while (roots.length) {
     for (const a of roots.pop().querySelectorAll("*")) {
       if (a.shadowRoot) roots.push(a.shadowRoot);
-      if (!a.matches("a[href]") || a.getClientRects().length === 0) continue;
+      if (a.matches(CONTROL) && !a.closest("[aria-hidden=true],[inert]") &&
+          a.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+        const r = a.getBoundingClientRect();
+        if (r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) controls++;
+      }
+      if (links.length >= 5000 || !a.matches("a[href]") || a.getClientRects().length === 0) continue;
       let href = a.href;
       if (typeof href !== "string") {
         try { href = new URL(a.getAttribute("href"), a.baseURI).href; }
@@ -433,10 +443,9 @@ const LINKS_JS: &str = r#"(() => {
       if (seen.has(key)) continue;
       seen.add(key);
       links.push({ name, href });
-      if (links.length === 5000) break;
     }
   }
-  return { status: "ok", url: location.href, links };
+  return { status: "ok", url: location.href, links, controls_in_view: controls };
 })()"#;
 
 /// Everything revalidation proves before a mutation proceeds.
