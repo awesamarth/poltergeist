@@ -409,9 +409,19 @@ const WATCH_MARK_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+const LINK_NAME_JS: &str = r#"(a) => {
+    let name = a.getAttribute("aria-label")?.trim();
+    if (name === undefined) {
+      const text = (a.innerText || "").replace(/\s+/g, " ").trim();
+      name = text.match(/^.{1,200}/u)?.[0].trimEnd() || a.getAttribute("title")?.trim();
+    }
+    return name;
+  }"#;
+
 // Also counts the controls drawn inside the viewport: an independent check on a
 // web_viewport_only AX read (fewer controls there means it pruned something visible).
 const LINKS_JS: &str = r#"(() => {
+  const linkName = __LINK_NAME__;
   const links = [];
   const seen = new Set();
   const roots = [document];
@@ -433,11 +443,7 @@ const LINKS_JS: &str = r#"(() => {
         catch (_) { continue; }
       }
       if (/^javascript:/i.test(href)) continue;
-      let name = a.getAttribute("aria-label")?.trim();
-      if (name === undefined) {
-        const text = (a.innerText || "").replace(/\s+/g, " ").trim();
-        name = text.match(/^.{1,200}/u)?.[0].trimEnd() || a.getAttribute("title")?.trim();
-      }
+      const name = linkName(a);
       if (!name) continue;
       const key = JSON.stringify([name, href]);
       if (seen.has(key)) continue;
@@ -447,6 +453,39 @@ const LINKS_JS: &str = r#"(() => {
   }
   return { status: "ok", url: location.href, links, controls_in_view: controls };
 })()"#;
+
+const REVEAL_LINK_JS: &str = r#"(name, href) => {
+  const linkName = __LINK_NAME__;
+  const roots = [document];
+  let matches = 0, el;
+  while (roots.length) {
+    for (const a of roots.pop().querySelectorAll("*")) {
+      if (a.shadowRoot) roots.push(a.shadowRoot);
+      if (a.matches("a[href]") && a.href === href &&
+          a.getClientRects().length > 0 && linkName(a) === name) {
+        matches++;
+        el = a;
+      }
+    }
+  }
+  if (matches !== 1) return { status: "ok", revealed: false, matches };
+  el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  const { x, y, width, height } = el.getBoundingClientRect();
+  return { status: "ok", revealed: true, rect: { x, y, width, height } };
+}"#;
+
+fn links_expression() -> String {
+    LINKS_JS.replace("__LINK_NAME__", LINK_NAME_JS)
+}
+
+fn reveal_link_expression(name: &str, href: &str) -> String {
+    format!(
+        "({})({}, {})",
+        REVEAL_LINK_JS.replace("__LINK_NAME__", LINK_NAME_JS),
+        json!(name),
+        json!(href),
+    )
+}
 
 /// Everything revalidation proves before a mutation proceeds.
 pub(crate) struct ValidatedTab {
@@ -1729,8 +1768,29 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: &str,
     ) -> Result<Value, BrowserRefusal> {
-        self.evaluate_bound_tab(session, target_id, tab_id, LINKS_JS, "links read")
-            .await
+        self.evaluate_bound_tab(
+            session,
+            target_id,
+            tab_id,
+            &links_expression(),
+            "links read",
+        )
+        .await
+    }
+
+    pub(crate) async fn reveal_link(
+        validated: &ValidatedTab,
+        name: &str,
+        href: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        Self::evaluate_attached_tab(
+            &validated.conn,
+            &validated.cdp_session,
+            &validated.tab.tab_id,
+            &reveal_link_expression(name, href),
+            "reveal_link",
+        )
+        .await
     }
 
     async fn evaluate_bound_tab(
@@ -1750,9 +1810,19 @@ impl BrowserEngine {
         })?;
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
+        Self::evaluate_attached_tab(&conn, &cdp_session, tab_id, expression, observation).await
+    }
+
+    async fn evaluate_attached_tab(
+        conn: &CdpConnection,
+        cdp_session: &str,
+        tab_id: &str,
+        expression: &str,
+        observation: &str,
+    ) -> Result<Value, BrowserRefusal> {
         let mut reply = conn
             .call(
-                Some(&cdp_session),
+                Some(cdp_session),
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
@@ -3806,6 +3876,12 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_and_reveal_share_the_name_computation() {
+        assert!(links_expression().contains(LINK_NAME_JS));
+        assert!(reveal_link_expression("Link", "https://example.com").contains(LINK_NAME_JS));
+    }
 
     #[test]
     fn dom_coverage_scan_collects_at_the_budget_and_stops_past_it() {

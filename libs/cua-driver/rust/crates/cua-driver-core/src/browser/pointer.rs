@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::action_record::{ActionExecutionRecord, ActualDelivery};
+use crate::action_record::{ActionEffect, ActionExecutionRecord, ActualDelivery};
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 use crate::tool_args::ArgsExt;
@@ -32,6 +32,8 @@ use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::required_session_schema;
 use super::store::{BrowserActionKind, FrameKind, FrameRef};
 use super::tools::{browser_protected_resource_scope, browser_resource_ownership};
+
+pub(crate) const REVEAL_LINK_ACTION: &str = "reveal_link";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerAction {
@@ -51,7 +53,7 @@ impl PointerAction {
             "scroll" => Ok(Self::Scroll),
             "drag" => Ok(Self::Drag),
             _ => Err(format!(
-                "action must be hover, right_click, double_click, scroll, or drag, got {value:?}"
+                "action must be hover, right_click, double_click, scroll, drag, or reveal_link, got {value:?}"
             )),
         }
     }
@@ -118,7 +120,7 @@ enum Location {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct PointerRequest {
+struct GestureRequest {
     action: PointerAction,
     route: InputRoute,
     /// `delivery_mode="foreground"`: the caller accepts that trusted input
@@ -129,6 +131,12 @@ struct PointerRequest {
     destination: Option<Location>,
     delta_x: f64,
     delta_y: f64,
+}
+
+#[derive(Debug, PartialEq)]
+enum PointerRequest<'a> {
+    Gesture(GestureRequest),
+    RevealLink { name: &'a str, href: &'a str },
 }
 
 fn explicit_session(args: &Value) -> Result<String, ToolResult> {
@@ -171,12 +179,25 @@ fn one_location(
     }
 }
 
-fn parse_request(args: &Value) -> Result<PointerRequest, String> {
-    let action = PointerAction::parse(
-        args.get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing required string field: action".to_owned())?,
-    )?;
+fn parse_request(args: &Value) -> Result<PointerRequest<'_>, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string field: action".to_owned())?;
+    if action == REVEAL_LINK_ACTION {
+        let required = |field| {
+            args.get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("action=reveal_link requires a non-empty string: {field}"))
+        };
+        return Ok(PointerRequest::RevealLink {
+            name: required("name")?,
+            href: required("href")?,
+        });
+    }
+
+    let action = PointerAction::parse(action)?;
     let route = InputRoute::parse(
         args.get("input_route")
             .and_then(Value::as_str)
@@ -211,7 +232,7 @@ fn parse_request(args: &Value) -> Result<PointerRequest, String> {
         return Err("delta_x and delta_y are valid only for action=scroll".into());
     }
 
-    Ok(PointerRequest {
+    Ok(PointerRequest::Gesture(GestureRequest {
         action,
         route,
         foreground,
@@ -219,7 +240,7 @@ fn parse_request(args: &Value) -> Result<PointerRequest, String> {
         destination,
         delta_x,
         delta_y,
-    })
+    }))
 }
 
 struct ResolvedRef {
@@ -278,14 +299,16 @@ impl BrowserPointerTool {
         Self {
             def: ToolDef {
                 name: "browser_pointer".into(),
-                description: "Perform hover, right-click, double-click, scroll, or drag in an exactly-bound browser tab. Semantic refs must declare pointer for hover, right-click, double-click, and drag; scroll accepts a scroll or pointer capability. The trusted route uses CDP Input events and refuses if standalone background posture cannot be preserved. The explicit dom_event route requires a page ref and synthesizes full-background DOM events. Never activates or brings a tab to the foreground.".into(),
+                description: "Perform hover, right-click, double-click, scroll, drag, or reveal a unique link in an exactly-bound browser tab. Semantic refs must declare pointer for hover, right-click, double-click, and drag; scroll accepts a scroll or pointer capability. The trusted route uses CDP Input events and refuses if standalone background posture cannot be preserved. The explicit dom_event route requires a page ref and synthesizes full-background DOM events. Never activates or brings a tab to the foreground.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "target_id": { "type": "string", "description": "Opaque target id minted by get_browser_state." },
                         "tab_id": { "type": "string", "description": "Opaque tab id minted by get_browser_state." },
                         "session": required_session_schema(),
-                        "action": { "type": "string", "enum": ["hover", "right_click", "double_click", "scroll", "drag"], "description": "Pointer gesture. scroll needs delta_x or delta_y; drag needs destination_ref or to_x/to_y." },
+                        "action": { "type": "string", "enum": ["hover", "right_click", "double_click", "scroll", "drag", "reveal_link"], "description": "Pointer action. scroll needs delta_x or delta_y; drag needs destination_ref or to_x/to_y; reveal_link needs name and href instead of a ref or coordinates." },
+                        "name": { "type": "string", "minLength": 1, "description": "Required for reveal_link: exact link name from get_browser_state with links:true." },
+                        "href": { "type": "string", "minLength": 1, "description": "Required for reveal_link: exact resolved link URL from get_browser_state with links:true." },
                         "input_route": { "type": "string", "enum": ["trusted", "dom_event"], "default": "trusted", "description": "trusted sends CDP Input events; dom_event synthesizes DOM events in the page and requires ref." },
                         "delivery_mode": { "type": "string", "enum": ["background", "foreground"], "default": "background", "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox)." },
                         "ref": { "type": "string", "description": "Origin page ref. Alternative to x/y." },
@@ -377,7 +400,7 @@ impl BrowserPointerTool {
     async fn dom_event(
         &self,
         session: &str,
-        request: &PointerRequest,
+        request: &GestureRequest,
         validated: &ValidatedTab,
         origin: &ResolvedRef,
         destination: Option<&ResolvedRef>,
@@ -524,7 +547,7 @@ impl BrowserPointerTool {
 
     fn success_json(
         &self,
-        request: &PointerRequest,
+        request: &GestureRequest,
         validated: &ValidatedTab,
         origin: &ResolvedRef,
         destination: Option<&ResolvedRef>,
@@ -554,7 +577,7 @@ impl BrowserPointerTool {
     async fn trusted(
         &self,
         session: &str,
-        request: &PointerRequest,
+        request: &GestureRequest,
         validated: &ValidatedTab,
         origin_ref: Option<&ResolvedRef>,
         destination_ref: Option<&ResolvedRef>,
@@ -697,7 +720,7 @@ impl BrowserPointerTool {
         &self,
         conn: &CdpConnection,
         cdp_session: &str,
-        request: &PointerRequest,
+        request: &GestureRequest,
         origin: (f64, f64),
         destination: Option<(f64, f64)>,
     ) -> anyhow::Result<()> {
@@ -775,7 +798,11 @@ impl Tool for BrowserPointerTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let action = BrowserAction::pointer(&args);
+        let action = if args["action"] == REVEAL_LINK_ACTION {
+            BrowserAction::reveal_link()
+        } else {
+            BrowserAction::pointer(&args)
+        };
         action.finish(self.run(args, action).await)
     }
 }
@@ -807,6 +834,32 @@ impl BrowserPointerTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+
+        let request = match request {
+            PointerRequest::Gesture(request) => request,
+            PointerRequest::RevealLink { name, href } => {
+                let mut result = BrowserEngine::reveal_link(&validated, name, href).await?;
+                result["target_id"] = json!(validated.record.target_id);
+                result["tab_id"] = json!(validated.tab.tab_id);
+                let (message, record) = if result["revealed"] == true {
+                    (
+                        "scrolled to the link",
+                        delivered(action, ActualDelivery::Background),
+                    )
+                } else {
+                    (
+                        "no unique rendered link matched",
+                        action
+                            .record(ActionEffect::SuspectedNoop)
+                            .build()
+                            .expect("a reveal_link no-op record satisfies the stable contract"),
+                    )
+                };
+                return Ok(ToolResult::text(message)
+                    .with_structured(result)
+                    .with_action_record(record));
+            }
+        };
         if request.route == InputRoute::Trusted && !request.foreground {
             if let Some(refusal) = self.trusted_background_refusal(&validated) {
                 return Err(refusal);
@@ -907,14 +960,16 @@ mod tests {
     #[test]
     fn parses_every_action_and_coordinate_origin() {
         for action in ["hover", "right_click", "double_click"] {
-            let parsed = parse_request(&json!({
-                "action": action,
-                "x": 12.5,
-                "y": 8,
-            }))
-            .unwrap();
-            assert_eq!(parsed.origin, Location::Coordinates(12.5, 8.0));
-            assert_eq!(parsed.route, InputRoute::Trusted);
+            let args = json!({ "action": action, "x": 12.5, "y": 8 });
+            let parsed = parse_request(&args).unwrap();
+            assert!(matches!(
+                parsed,
+                PointerRequest::Gesture(GestureRequest {
+                    origin: Location::Coordinates(12.5, 8.0),
+                    route: InputRoute::Trusted,
+                    ..
+                })
+            ));
         }
     }
 
@@ -951,13 +1006,62 @@ mod tests {
         assert!(parse_request(&json!({ "action": "scroll", "ref": "p1:0" }))
             .unwrap_err()
             .contains("non-zero"));
-        let parsed = parse_request(&json!({
-            "action": "scroll",
-            "ref": "p1:0",
-            "delta_y": 240,
-        }))
-        .unwrap();
-        assert_eq!(parsed.delta_y, 240.0);
+        let args = json!({ "action": "scroll", "ref": "p1:0", "delta_y": 240 });
+        let parsed = parse_request(&args).unwrap();
+        assert!(matches!(
+            parsed,
+            PointerRequest::Gesture(GestureRequest { delta_y: 240.0, .. })
+        ));
+    }
+
+    #[test]
+    fn reveal_link_requires_exact_nonempty_strings_without_a_location() {
+        let args = json!({
+            "action": "reveal_link",
+            "name": "Link",
+            "href": "https://example.com/path",
+        });
+        assert_eq!(
+            parse_request(&args).unwrap(),
+            PointerRequest::RevealLink {
+                name: "Link",
+                href: "https://example.com/path",
+            }
+        );
+        for field in ["name", "href"] {
+            let expected = format!("action=reveal_link requires a non-empty string: {field}");
+            let mut invalid = args.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert_eq!(parse_request(&invalid).unwrap_err(), expected);
+            for value in [json!(""), json!(42), Value::Null] {
+                invalid[field] = value;
+                assert_eq!(parse_request(&invalid).unwrap_err(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn reveal_link_readback_conforms_to_the_wire_schema() {
+        let schema = cua_driver_contract::advertised_tool_output_schema("browser_pointer").unwrap();
+        let readback_schema = jsonschema::validator_for(&schema["anyOf"][2]).unwrap();
+        for output in [
+            json!({"revealed": true, "rect": {"x": 12, "y": 30, "width": 40, "height": 20}}),
+            json!({"revealed": false, "matches": 0}),
+            json!({"revealed": false, "matches": 2}),
+        ] {
+            let mut output = output;
+            output["status"] = json!("ok");
+            output["target_id"] = json!("target");
+            output["tab_id"] = json!("tab");
+            if let Err(error) = readback_schema.validate(&output) {
+                panic!("{output}: {error}");
+            }
+            let wire = json!({ "content": [], "structuredContent": output });
+            assert_eq!(
+                crate::mcp_result::conforming_tool_result("browser_pointer", wire.clone()),
+                wire
+            );
+        }
     }
 
     #[test]

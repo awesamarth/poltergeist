@@ -103,7 +103,7 @@ pub const CONTRACT_VERSION: &str = "0.9.0";
 /// per-request negotiation are defined by the endpoint implementation.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// Tools whose successful result is the shared closed [`ActionResult`].
+/// Tools that publish the shared closed [`ActionResult`] for input actions.
 ///
 /// Keep this vocabulary in the contract crate so MCP schema advertising,
 /// runtime validation, SDK normalization, and the execution seam cannot drift.
@@ -338,8 +338,9 @@ pub fn tool_success_output_schema(name: &str) -> Option<Value> {
 /// The `outputSchema` one tool advertises on `tools/list`, or `None` when it
 /// advertises none.
 ///
-/// Action tools answer with the shared `ActionResult` shape; everything else
-/// uses its own success schema when it has one. Both are wrapped by
+/// Action tools answer with the shared `ActionResult` shape; browser_pointer
+/// also answers with readback for reveal_link. Other tools use their own
+/// success schema when they have one. These are wrapped by
 /// [`advertised_output_schema`] so the refusal arm rides along, because MCP
 /// holds every `structuredContent` a tool emits — refusals included — to this
 /// schema.
@@ -354,7 +355,14 @@ pub fn advertised_tool_output_schema(name: &str) -> Option<Value> {
     } else {
         tool_success_output_schema(name)
     };
-    success.map(advertised_output_schema)
+    let mut schema = advertised_output_schema(success?);
+    if name == "browser_pointer" {
+        schema["anyOf"]
+            .as_array_mut()
+            .expect("advertised schema has output variants")
+            .push(outputs::RevealLinkOutput::output_schema());
+    }
+    Some(schema)
 }
 
 /// Whether [`advertised_tool_output_schema`] would answer with a schema.
@@ -374,6 +382,10 @@ pub fn advertises_output_schema(name: &str) -> bool {
 /// Validate a successful structured payload against the Rust output type that
 /// also generates its SDK schema. Returns `Ok(false)` for non-SDK tools.
 pub fn validate_success_output(name: &str, value: Value) -> Result<bool, String> {
+    if name == "browser_pointer" && value["status"] == "ok" {
+        validate_typed_output::<outputs::RevealLinkOutput>(value)?;
+        return Ok(true);
+    }
     if is_action_result_tool(name) {
         validate_typed_output::<ActionResult>(value)?;
         return Ok(true);

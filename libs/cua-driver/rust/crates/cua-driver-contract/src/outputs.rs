@@ -18,6 +18,48 @@ pub trait ToolOutput: Serialize + DeserializeOwned + JsonSchema {
     }
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevealLinkOutput {
+    status: RevealLinkStatus,
+    target_id: String,
+    tab_id: String,
+    revealed: bool,
+    rect: Option<RevealLinkRect>,
+    matches: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum RevealLinkStatus {
+    Ok,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevealLinkRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ToolOutput for RevealLinkOutput {
+    fn output_schema() -> Value {
+        output_schema_with_additional_properties::<Self>(false)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match (self.revealed, self.rect.as_ref(), self.matches) {
+            (true, Some(_), None) => Ok(()),
+            (false, None, Some(count)) if count != 1 => Ok(()),
+            _ => Err(
+                "reveal_link requires a rect for a unique match, otherwise a match count".into(),
+            ),
+        }
+    }
+}
+
 /// Schema for the refusal payload a tool emits alongside `isError: true`.
 ///
 /// Refusals answer with a diagnostic shape rather than the success shape, and

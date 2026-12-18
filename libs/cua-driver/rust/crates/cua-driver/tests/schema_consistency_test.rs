@@ -111,9 +111,19 @@ fn registered_tool_contracts_match_on_active_backend() {
             let expected =
                 cua_driver_contract::advertised_output_schema(ActionResult::output_schema());
             let actual = tool.get("outputSchema");
-            if actual != Some(&expected) {
+            let conforms = if name == "browser_pointer" {
+                // reveal_link adds a separate readback variant.
+                actual.is_some_and(|schema| {
+                    schema["anyOf"]
+                        .as_array()
+                        .is_some_and(|arms| arms.starts_with(expected["anyOf"].as_array().unwrap()))
+                })
+            } else {
+                actual == Some(&expected)
+            };
+            if !conforms {
                 violations.push(format!(
-                    "{name}: live outputSchema does not equal the advertised ActionResult schema \
+                    "{name}: live outputSchema does not advertise the ActionResult schema \
                      (success variant + refusal envelope); actual={} expected={expected}",
                     actual.unwrap_or(&Value::Null)
                 ));

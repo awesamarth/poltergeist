@@ -46,6 +46,13 @@ impl BrowserAction {
         }
     }
 
+    pub(crate) fn reveal_link() -> Self {
+        Self {
+            transport: ActionTransport::BrowserCdpRuntimeFunction,
+            requested: RequestedDelivery::NotApplicable,
+        }
+    }
+
     /// `browser_type`: CDP text and key input.
     pub(crate) fn keys(args: &Value) -> Self {
         Self {

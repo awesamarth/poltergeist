@@ -141,7 +141,12 @@ fn held_to_advertised_schema(tool: &str, result: Value, has_schema: bool) -> Val
         // A refusal payload satisfies the advertised schema's other arm. The
         // typed success validator would reject it, so ask the arm it belongs
         // to rather than replacing a payload a client accepts.
-        Some(structured) if is_refusal_envelope(structured) => Value::Object(result),
+        Some(structured)
+            if is_refusal_envelope(structured)
+                && !(tool == "browser_pointer" && structured["status"] == "ok") =>
+        {
+            Value::Object(result)
+        }
         Some(structured) => match validate_wire_output(tool, structured)
             .and_then(|()| validate_success_output(tool, structured.clone()))
         {
