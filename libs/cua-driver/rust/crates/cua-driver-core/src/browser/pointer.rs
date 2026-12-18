@@ -838,9 +838,9 @@ impl BrowserPointerTool {
         let request = match request {
             PointerRequest::Gesture(request) => request,
             PointerRequest::RevealLink { name, href } => {
-                let mut result = BrowserEngine::reveal_link(&validated, name, href).await?;
-                result["target_id"] = json!(validated.record.target_id);
-                result["tab_id"] = json!(validated.tab.tab_id);
+                // Answered like every other action (ActionResult): clients built against the stable
+                // contract reject any other success shape. A link that is not unique is a no-op.
+                let result = BrowserEngine::reveal_link(&validated, name, href).await?;
                 let (message, record) = if result["revealed"] == true {
                     (
                         "scrolled to the link",
@@ -855,9 +855,7 @@ impl BrowserPointerTool {
                             .expect("a reveal_link no-op record satisfies the stable contract"),
                     )
                 };
-                return Ok(ToolResult::text(message)
-                    .with_structured(result)
-                    .with_action_record(record));
+                return Ok(ToolResult::text(message).with_action_record(record));
             }
         };
         if request.route == InputRoute::Trusted && !request.foreground {
