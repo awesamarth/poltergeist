@@ -268,6 +268,8 @@ mod tests {
             query: None,
             max_elements,
             max_depth: None,
+            #[cfg(target_os = "macos")]
+            web_viewport_only: false,
         }
     }
 

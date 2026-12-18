@@ -429,19 +429,22 @@ impl NodeAttributes {
                 Ok(Some([point[0], point[1], size[0], size[1]]))
             }),
             NodeAttributes::Unanswered(_) => None,
-            NodeAttributes::Batch(_) => {
-                let mut point = [0.0_f64; 2];
-                let mut size = [0.0_f64; 2];
-                if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
-                    || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
-                    || size[0] < 1.0
-                    || size[1] < 1.0
-                {
-                    return None;
-                }
-                Some([point[0], point[1], size[0], size[1]])
-            }
+            NodeAttributes::Batch(_) => self
+                .batched_screen_rect()
+                .filter(|rect| !(rect[2] < 1.0 || rect[3] < 1.0)),
         }
+    }
+
+    /// Geometry for pruning, including degenerate rects and without AX fallback calls.
+    pub(crate) unsafe fn batched_screen_rect(&self) -> Option<[f64; 4]> {
+        let mut point = [0.0_f64; 2];
+        let mut size = [0.0_f64; 2];
+        if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
+            || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
+        {
+            return None;
+        }
+        Some([point[0], point[1], size[0], size[1]])
     }
 
     unsafe fn ax_value(&self, attr: NodeAttr, kind: AXValueType, out: &mut [f64; 2]) -> bool {

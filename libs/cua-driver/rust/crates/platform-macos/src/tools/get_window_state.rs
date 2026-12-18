@@ -87,6 +87,11 @@ fn def() -> &'static ToolDef {
                     "minimum": 1,
                     "description": "Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search."
                 },
+                "web_viewport_only": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Prune offscreen AX subtrees inside web content and report their count as offscreen_pruned."
+                },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
@@ -412,6 +417,10 @@ impl Tool for GetWindowStateTool {
         // the AX walker's own.
         let walk_defaults = cua_driver_core::walk_defaults::active();
         let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        let web_viewport_only = args
+            .get("web_viewport_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
@@ -436,6 +445,7 @@ impl Tool for GetWindowStateTool {
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                    web_viewport_only,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
@@ -793,6 +803,10 @@ impl Tool for GetWindowStateTool {
                 Use `max_elements` / `max_depth` to bound the \
                 AX walk on apps with very large trees."
         });
+        if web_viewport_only {
+            structured["offscreen_pruned"] =
+                serde_json::json!(tree_result.as_ref().map_or(0, |r| r.offscreen_pruned));
+        }
         if query.is_some() {
             structured["filtered_element_count"] = serde_json::json!(filtered_element_count);
         }
@@ -1068,6 +1082,7 @@ impl Tool for GetWindowStateTool {
                         query: query.clone(),
                         max_elements,
                         max_depth: Some(max_depth),
+                        web_viewport_only,
                     },
                     focus_probe: Some(&focus_probe),
                 },

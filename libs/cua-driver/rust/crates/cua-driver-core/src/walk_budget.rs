@@ -138,6 +138,11 @@ impl WalkBudget {
         true
     }
 
+    /// Undo the node charge after an admitted node was pruned before walking it.
+    pub fn refund_visit(&mut self) {
+        self.visited -= 1;
+    }
+
     /// Hold back up to `count` nodes of the unreserved node budget and return
     /// how many were held. A walker holds nodes for the siblings it has not
     /// walked yet and [`WalkBudget::release`]s each sibling's share before

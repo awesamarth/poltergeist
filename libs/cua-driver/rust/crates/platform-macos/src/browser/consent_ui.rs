@@ -700,6 +700,7 @@ mod tests {
                     tree_markdown: String::new(),
                     truncated: false,
                     depth_truncated: false,
+                    offscreen_pruned: 0,
                     walk: budget.outcome(),
                     window_scope: None,
                     ax_enumeration: None,

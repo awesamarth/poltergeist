@@ -284,6 +284,8 @@ pub struct ViewKey {
     pub query: Option<String>,
     pub max_elements: usize,
     pub max_depth: Option<usize>,
+    #[cfg(target_os = "macos")]
+    pub web_viewport_only: bool,
 }
 
 pub struct ViewContext<'a> {
@@ -894,6 +896,8 @@ pub(crate) fn remember_for_test(snapshot_id: &str, pid: i64, window_id: u64, mar
             query: None,
             max_elements: DEFAULT_MAX_ELEMENTS,
             max_depth: None,
+            #[cfg(target_os = "macos")]
+            web_viewport_only: false,
         },
         focus_probe: None,
     };
@@ -1544,6 +1548,8 @@ mod tests {
                 query: None,
                 max_elements: 250,
                 max_depth: None,
+                #[cfg(target_os = "macos")]
+                web_viewport_only: false,
             },
             focus_probe: None,
         }

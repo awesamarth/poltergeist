@@ -6612,6 +6612,8 @@ resources:
             query: None,
             max_elements: 250,
             max_depth: None,
+            #[cfg(target_os = "macos")]
+            web_viewport_only: false,
         };
         let planned = record(9301, 5, &view, Some("s0000d301"), "- [1] Button \"OK\"");
         let result = registry

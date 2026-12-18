@@ -14,7 +14,7 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
+use super::batch::{copy_string_attrs, ChildrenRead, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
@@ -245,6 +245,7 @@ pub struct TreeWalkResult {
     pub truncated: bool,
     /// True when nodes past `max_depth` were omitted, independently of budget `truncated`.
     pub depth_truncated: bool,
+    pub offscreen_pruned: usize,
     /// Why and where the walk stopped (see [`cua_driver_core::walk_budget`]).
     pub walk: WalkOutcome,
     /// Whether the requested `window_id` actually resolved to an AX surface,
@@ -333,6 +334,7 @@ pub fn walk_tree_bounded(
         query,
         max_depth,
         WalkBudget::nodes_only(max_elements),
+        false,
     )
 }
 
@@ -347,8 +349,16 @@ pub(crate) fn walk_native_chrome_bounded(
         None,
         DEFAULT_MAX_DEPTH,
         WalkBudget::nodes_only(max_elements),
-        false,
+        WebContent::Skip,
     )
+}
+
+#[derive(Clone, Copy)]
+enum WebContent {
+    Skip,
+    Full,
+    FindViewport,
+    WithinViewport([f64; 4]),
 }
 
 /// [`walk_tree_bounded`] under a caller's [`WalkBudget`]: the walk also stops
@@ -361,8 +371,14 @@ pub fn walk_tree_budgeted(
     query: Option<&str>,
     max_depth: usize,
     budget: WalkBudget,
+    web_viewport_only: bool,
 ) -> TreeWalkResult {
-    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true)
+    let web_content = if web_viewport_only {
+        WebContent::FindViewport
+    } else {
+        WebContent::Full
+    };
+    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, web_content)
 }
 
 fn walk_tree_with_web_content(
@@ -371,7 +387,7 @@ fn walk_tree_with_web_content(
     query: Option<&str>,
     max_depth: usize,
     mut budget: WalkBudget,
-    include_web_content: bool,
+    web_content: WebContent,
 ) -> TreeWalkResult {
     super::responsiveness::install_default_messaging_timeout();
 
@@ -379,6 +395,7 @@ fn walk_tree_with_web_content(
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
     let mut index_counter = 0usize;
     let mut depth_truncated = false;
+    let mut offscreen_pruned = 0;
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
 
@@ -390,6 +407,7 @@ fn walk_tree_with_web_content(
                 nodes,
                 truncated: false,
                 depth_truncated: false,
+                offscreen_pruned,
                 walk: budget.outcome(),
                 window_scope: window_id.map(|_| WindowScope::AxUnresolved {
                     ax_window_count: 0,
@@ -418,6 +436,7 @@ fn walk_tree_with_web_content(
                         nodes,
                         truncated: false,
                         depth_truncated: false,
+                        offscreen_pruned,
                         walk: budget.outcome(),
                         window_scope: Some(scope),
                         ax_enumeration: None,
@@ -468,6 +487,7 @@ fn walk_tree_with_web_content(
                         nodes,
                         truncated: walk.truncated(),
                         depth_truncated: false,
+                        offscreen_pruned,
                         walk,
                         window_scope: None,
                         ax_enumeration: None,
@@ -511,6 +531,7 @@ fn walk_tree_with_web_content(
                                 nodes,
                                 truncated: walk.truncated(),
                                 depth_truncated: false,
+                                offscreen_pruned,
                                 walk,
                                 window_scope: Some(WindowScope::AxUnresolved {
                                     ax_window_count: 0,
@@ -536,7 +557,7 @@ fn walk_tree_with_web_content(
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
         // reads the page as it is now.
-        if include_web_content {
+        if !matches!(web_content, WebContent::Skip) {
             for &child in walk_these.iter().take(MAX_WEB_FLUSH_WINDOWS) {
                 if copy_string_attr(child, "AXRole").as_deref() == Some("AXWindow") {
                     super::enablement::flush_pending_web_updates(pid, child);
@@ -568,7 +589,8 @@ fn walk_tree_with_web_content(
                 &mut budget,
                 &mut depth_truncated,
                 max_depth,
-                include_web_content,
+                web_content,
+                &mut offscreen_pruned,
             );
         }
 
@@ -598,6 +620,7 @@ fn walk_tree_with_web_content(
         nodes,
         truncated: walk.truncated(),
         depth_truncated,
+        offscreen_pruned,
         walk,
         window_scope,
         ax_enumeration,
@@ -830,6 +853,23 @@ fn child_walk_depth(role: &str, walk_depth: usize) -> usize {
     }
 }
 
+fn is_off_viewport(rect: Option<[f64; 4]>, [vx, vy, vw, vh]: [f64; 4]) -> bool {
+    let Some([x, y, w, h]) = rect else {
+        return false;
+    };
+    let (right, bottom) = (x + w, y + h);
+    let (vright, vbottom) = (vx + vw, vy + vh);
+    if right < vx || x > vright || bottom < vy || y > vbottom {
+        return true;
+    }
+    // Chromium clamps scrolled-out nodes to thin slivers along the viewport edge.
+    (w <= 1.0 || h <= 1.0)
+        && ((x - vx).abs() <= 1.0
+            || (right - vright).abs() <= 1.0
+            || (y - vy).abs() <= 1.0
+            || (bottom - vbottom).abs() <= 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: AXUIElementRef,
@@ -844,7 +884,8 @@ unsafe fn walk_element(
     budget: &mut WalkBudget,
     depth_truncated: &mut bool,
     max_depth: usize,
-    include_web_content: bool,
+    web_content: WebContent,
+    offscreen_pruned: &mut usize,
 ) {
     if walk_depth > max_depth {
         *depth_truncated = true;
@@ -856,10 +897,15 @@ unsafe fn walk_element(
 
     set_messaging_timeout(element);
 
-    // Under a native menu subtree the children are deferred until
-    // `may_read_children` decides the menu is open.
+    // Once inside a known viewport, leave AXChildren out of the batch so
+    // pruned subtrees never ask for them.
+    let children_read = if matches!(web_content, WebContent::WithinViewport(_)) {
+        ChildrenRead::Deferred
+    } else {
+        children_read_for(in_native_menu)
+    };
     let started = Instant::now();
-    let attrs = NodeAttributes::read(element, children_read_for(in_native_menu));
+    let attrs = NodeAttributes::read(element, children_read);
     if let Some(error) = attrs.unanswered_error() {
         if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
             budget.stop_for_app_unresponsive();
@@ -883,9 +929,24 @@ unsafe fn walk_element(
     // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
     // so its children must always be read inside web content.
     let in_web_content = in_web_content || is_web_content_role(&role);
-    if in_web_content && !include_web_content {
+    if in_web_content && matches!(web_content, WebContent::Skip) {
         return;
     }
+
+    let web_content = match web_content {
+        WebContent::FindViewport if role == "AXWebArea" => attrs
+            .batched_screen_rect()
+            .filter(|rect| rect[2] > 0.0 && rect[3] > 0.0)
+            .map_or(WebContent::Full, WebContent::WithinViewport),
+        WebContent::WithinViewport(viewport)
+            if role != "AXWebArea" && is_off_viewport(attrs.batched_screen_rect(), viewport) =>
+        {
+            *offscreen_pruned += 1;
+            budget.refund_visit();
+            return;
+        }
+        _ => web_content,
+    };
 
     // Sticky: once inside a native menu subtree (outside web content),
     // all descendants use Deferred so intermediate wrappers (AXGroup,
@@ -973,7 +1034,8 @@ unsafe fn walk_element(
                 budget,
                 depth_truncated,
                 max_depth,
-                include_web_content,
+                web_content,
+                offscreen_pruned,
             );
             CFRelease(child as CFTypeRef);
         }
@@ -1074,7 +1136,8 @@ unsafe fn walk_element(
                 budget,
                 depth_truncated,
                 max_depth,
-                include_web_content,
+                web_content,
+                offscreen_pruned,
             );
             CFRelease(child as CFTypeRef);
         }
@@ -1232,9 +1295,44 @@ unsafe fn walk_element(
             budget,
             depth_truncated,
             max_depth,
-            include_web_content,
+            web_content,
+            offscreen_pruned,
         );
         CFRelease(child as CFTypeRef);
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::is_off_viewport;
+
+    const VIEWPORT: [f64; 4] = [10.0, 20.0, 100.0, 80.0];
+
+    #[test]
+    fn viewport_pruning_requires_a_rect_and_keeps_intersections() {
+        assert!(!is_off_viewport(None, VIEWPORT));
+        for rect in [
+            [40.0, 40.0, 30.0, 20.0],
+            [0.0, 0.0, 15.0, 25.0],
+            [110.0, 50.0, 30.0, 20.0],
+            [40.0, 40.0, 30.0, 0.0],
+        ] {
+            assert!(!is_off_viewport(Some(rect), VIEWPORT), "{rect:?}");
+        }
+        assert!(is_off_viewport(Some([0.0, 30.0, 9.0, 20.0]), VIEWPORT));
+    }
+
+    #[test]
+    fn viewport_pruning_rejects_degenerate_rects_at_each_clamped_edge() {
+        for rect in [
+            [11.0, 40.0, 1.0, 20.0],
+            [108.0, 40.0, 1.0, 20.0],
+            [40.0, 21.0, 20.0, 1.0],
+            [40.0, 98.0, 20.0, 1.0],
+        ] {
+            assert!(is_off_viewport(Some(rect), VIEWPORT), "{rect:?}");
+        }
+        assert!(!is_off_viewport(Some([40.0, 22.0, 20.0, 1.0]), VIEWPORT));
     }
 }
 
