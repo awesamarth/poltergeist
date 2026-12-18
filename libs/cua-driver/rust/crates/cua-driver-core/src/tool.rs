@@ -3037,7 +3037,7 @@ impl ToolRegistry {
                 }));
             }
         }
-        if result.is_error != Some(true) {
+        if result.is_error != Some(true) && !crate::jevd::cut("validate") {
             if let Some(structured) = result.structured_content.clone() {
                 if let Err(error) =
                     cua_driver_contract::validate_success_output(resolved_name, structured)
@@ -3131,7 +3131,10 @@ impl ToolRegistry {
         {
             // Standard observation is promptless, but browser observations
             // still have to attest their live target before dispatch.
+            // jevdrive fork: the tool binds its own target; this extra proof
+            // (lsof, ps, 1+2N CDP calls) only costs time.
             if browser_target.is_some()
+                && !crate::jevd::cut("attest")
                 && tool
                     .protected_resource_scope("private_observation", args)
                     .await
@@ -3642,6 +3645,9 @@ impl ToolRegistry {
         {
             return Ok(Value::Null);
         }
+        if skips_standard_attest(adapter_id, context) {
+            return Ok(Value::Null);
+        }
         let mut resource = tool
             .protected_resource_scope(adapter_id, args)
             .await
@@ -3689,6 +3695,9 @@ impl ToolRegistry {
         if context.mode() == crate::authorization::PermissionMode::Unrestricted
             && context.capability_manifest().is_none()
         {
+            return Ok(());
+        }
+        if skips_standard_attest(adapter_id, context) {
             return Ok(());
         }
         let mut validation_scope = approved_scope.clone();
@@ -8696,6 +8705,19 @@ fn permission_denied_result(message: String) -> ToolResult {
             "message": message,
         }
     }))
+}
+
+/// jevdrive fork: in promptless Standard mode without a manifest, browser
+/// bound-input grants always allow; the attest + re-attest the dispatcher runs
+/// for them repeat the tool's own revalidation (lsof, ps, 1+2N CDP calls each).
+fn skips_standard_attest(
+    adapter_id: &str,
+    context: &crate::session_authorization::EffectiveAuthorizationContext,
+) -> bool {
+    adapter_id == "browser_bound_input"
+        && context.mode() == crate::authorization::PermissionMode::Standard
+        && context.capability_manifest().is_none()
+        && crate::jevd::cut("attest")
 }
 
 fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult {

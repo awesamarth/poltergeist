@@ -2199,6 +2199,11 @@ impl BrowserEngine {
         viewport_y: f64,
         kind: BrowserVisualActionKind,
     ) {
+        // jevdrive fork: jevdrive never shows the agent cursor; skip the two
+        // page round trips that only position it.
+        if crate::jevd::cut("visualize") {
+            return;
+        }
         // `document.visibilityState` distinguishes the selected tab without
         // focusing its native window or invoking any CDP activation command.
         // Treat an unavailable or malformed proof as inactive: omitting

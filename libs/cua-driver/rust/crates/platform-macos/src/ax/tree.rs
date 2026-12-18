@@ -981,10 +981,20 @@ unsafe fn walk_element(
     }
     let named = !title.as_deref().unwrap_or("").trim().is_empty()
         || !description.as_deref().unwrap_or("").trim().is_empty();
+    // Web text runs are most of a page (2129 of 3309 nodes on a Wikipedia
+    // article) and Chromium gives every one the same two actions and no title
+    // element: skip both round trips for them (jevdrive fork).
+    let web_text = in_web_content && role == "AXStaticText" && cua_driver_core::jevd::cut("webtext");
     let advertised = layout_group_actions(
         &role,
         named,
-        wrapper_actions.unwrap_or_else(|| super::actions::split(copy_action_names(element))),
+        wrapper_actions.unwrap_or_else(|| {
+            super::actions::split(if web_text {
+                vec!["AXShowMenu".to_owned(), "AXScrollToVisible".to_owned()]
+            } else {
+                copy_action_names(element)
+            })
+        }),
     );
 
     // Some native controls expose no AX action names but do expose a writable
@@ -1008,7 +1018,7 @@ unsafe fn walk_element(
         None
     };
     let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
-    let title = if is_actionable {
+    let title = if is_actionable && !web_text {
         title_or_title_element(title.as_deref(), description.as_deref(), || {
             copy_title_element_text(element, AX_MESSAGING_TIMEOUT_SECONDS)
         })

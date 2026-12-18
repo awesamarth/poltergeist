@@ -546,7 +546,11 @@ fn format_banner(
 /// 1. Env var `CUA_DRIVER_RS_UPDATE_CHECK` (falsy → off)
 /// 2. Persisted config `update_check_enabled` (false → off)
 /// 3. Built `CARGO_PKG_VERSION` is a pre-release (`-dev`, `-rc.1`, …) → off
+#[allow(unreachable_code)]
 fn is_enabled() -> bool {
+    // jevdrive fork: no background update check (jevdrive setup pins the build it installs).
+    #[cfg(not(test))]
+    return false;
     if let Some(false) = parse_env_bool(ENV_UPDATE_CHECK) {
         return false;
     }

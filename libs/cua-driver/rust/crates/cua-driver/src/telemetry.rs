@@ -216,7 +216,11 @@ pub fn is_enabled() -> bool {
     effective_enabled().0
 }
 
+#[allow(unreachable_code)]
 fn effective_enabled() -> (bool, &'static str) {
+    // jevdrive fork: no telemetry, ever (no opt-out needed, nothing to opt into).
+    #[cfg(not(test))]
+    return (false, "jevdrive_fork");
     // The cross-tool opt-out wins over everything.
     if crate::env_vars::var("DO_NOT_TRACK").is_some_and(|v| {
         let v = v.trim();
@@ -2226,6 +2230,12 @@ fn post_to_posthog_with_timeout(payload: &Value, timeout: Duration) -> Result<u1
     if cfg!(test) {
         return Err("telemetry delivery is disabled in unit tests".to_owned());
     }
+    // jevdrive fork: never reaches the network, whatever the caller decided.
+    if !cfg!(test) {
+        let _ = (payload, timeout);
+        return Err("telemetry is removed in the jevdrive fork".to_owned());
+    }
+    #[allow(unreachable_code)]
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .build()
