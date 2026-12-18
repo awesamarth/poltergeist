@@ -49,6 +49,7 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
     registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
     registry.register(Box::new(BrowserOpenTabTool::new(engine.clone())));
+    registry.register(Box::new(BrowserCloseTabTool::new(engine.clone())));
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
@@ -1906,6 +1907,130 @@ impl Tool for BrowserOpenTabTool {
             "tab_id": new_tab_id,
             "url": url,
         }))
+    }
+}
+
+// ── browser_close_tab (jevdrive fork) ────────────────────────────────────────
+//
+// Close exactly one tab of a bound window by its tab_id, through CDP. A Cmd+W
+// keystroke closes whatever tab is selected when it lands (or nothing, for a
+// browser in the background); this closes the named target or nothing.
+
+pub struct BrowserCloseTabTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserCloseTabTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        let def = ToolDef {
+            name: "browser_close_tab".into(),
+            description: "Close exactly the tab tab_id of an exactly-bound browser window \
+                (for example one opened with browser_open_tab). With expect_url, refused \
+                unless the tab shows exactly that URL. Never touches another tab."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": schema_target_id(),
+                    "tab_id": schema_tab_id(),
+                    "expect_url": { "type": "string", "description": "Close only if the tab's current URL is exactly this." },
+                    "session": schema_session(),
+                },
+                "required": ["target_id", "tab_id"],
+                "additionalProperties": true
+            }),
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        };
+        Self { def, engine }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserCloseTabTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id")) {
+            (Ok(t), Ok(tab)) => (t, tab),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let expect_url = args.opt_str("expect_url");
+        let _mutation = match self.engine.lock_mutation(&session, &target_id, &tab_id).await {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
+            .await
+        {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let conn = &validated.conn;
+        let cdp_target_id = validated.tab.cdp_target_id.clone();
+        let info = conn
+            .call(None, "Target.getTargetInfo", json!({ "targetId": cdp_target_id }))
+            .await;
+        let url = info
+            .as_ref()
+            .ok()
+            .and_then(|v| v.pointer("/targetInfo/url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(want) = expect_url.as_deref() {
+            if url.as_deref() != Some(want) {
+                return ToolResult::error(format!(
+                    "tab {tab_id} does not show the expected URL; nothing was closed"
+                ))
+                .with_structured(json!({
+                    "status": "refused",
+                    "code": "url_mismatch",
+                    "tab_id": tab_id,
+                    "url": url,
+                }));
+            }
+        }
+        let closed = conn
+            .call(None, "Target.closeTarget", json!({ "targetId": cdp_target_id }))
+            .await;
+        match closed {
+            Ok(result) if result.get("success").and_then(Value::as_bool) != Some(false) => {
+                self.engine.store.update_target(&session, &target_id, |rec| {
+                    rec.tabs.shift_remove(&tab_id);
+                });
+                ToolResult::text(format!("closed tab {tab_id}")).with_structured(json!({
+                    "status": "ok",
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "url": url,
+                }))
+            }
+            Ok(_) => ToolResult::error(format!("the browser did not close tab {tab_id}")),
+            Err(e) => ToolResult::error(format!("could not close tab {tab_id}: {e}")),
+        }
     }
 }
 

@@ -1158,7 +1158,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // page via CDP, not on the OS input layer.
         "get_browser_state" => &["browser.state"],
         "browser_prepare" => &["browser.prepare"],
-        "browser_navigate" | "browser_open_tab" => &["browser.navigate"],
+        "browser_navigate" | "browser_open_tab" | "browser_close_tab" => &["browser.navigate"],
         "browser_motion_policy" => &["browser.motion.policy"],
         "browser_click" => &["browser.input.click"],
         "browser_type" => &["browser.input.type"],
