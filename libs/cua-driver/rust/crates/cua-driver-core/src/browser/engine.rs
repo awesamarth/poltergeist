@@ -409,6 +409,36 @@ const WATCH_MARK_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+const LINKS_JS: &str = r#"(() => {
+  const links = [];
+  const seen = new Set();
+  const roots = [document];
+  while (roots.length && links.length < 5000) {
+    for (const a of roots.pop().querySelectorAll("*")) {
+      if (a.shadowRoot) roots.push(a.shadowRoot);
+      if (!a.matches("a[href]") || a.getClientRects().length === 0) continue;
+      let href = a.href;
+      if (typeof href !== "string") {
+        try { href = new URL(a.getAttribute("href"), a.baseURI).href; }
+        catch (_) { continue; }
+      }
+      if (/^javascript:/i.test(href)) continue;
+      let name = a.getAttribute("aria-label")?.trim();
+      if (name === undefined) {
+        const text = (a.innerText || "").replace(/\s+/g, " ").trim();
+        name = text.match(/^.{1,200}/u)?.[0].trimEnd() || a.getAttribute("title")?.trim();
+      }
+      if (!name) continue;
+      const key = JSON.stringify([name, href]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      links.push({ name, href });
+      if (links.length === 5000) break;
+    }
+  }
+  return { status: "ok", url: location.href, links };
+})()"#;
+
 /// Everything revalidation proves before a mutation proceeds.
 pub(crate) struct ValidatedTab {
     pub conn: Arc<CdpConnection>,
@@ -1674,6 +1704,34 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: &str,
     ) -> Result<Value, BrowserRefusal> {
+        self.evaluate_bound_tab(
+            session,
+            target_id,
+            tab_id,
+            &WATCH_MARK_JS.replace("__INSTALL__", WATCH_INSTALL_JS),
+            "change mark",
+        )
+        .await
+    }
+
+    pub(crate) async fn links(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        self.evaluate_bound_tab(session, target_id, tab_id, LINKS_JS, "links read")
+            .await
+    }
+
+    async fn evaluate_bound_tab(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        expression: &str,
+        observation: &str,
+    ) -> Result<Value, BrowserRefusal> {
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
             refuse(
@@ -1683,25 +1741,25 @@ impl BrowserEngine {
         })?;
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
-        let reply = conn
+        let mut reply = conn
             .call(
                 Some(&cdp_session),
                 "Runtime.evaluate",
                 json!({
-                    "expression": WATCH_MARK_JS.replace("__INSTALL__", WATCH_INSTALL_JS),
+                    "expression": expression,
                     "returnByValue": true,
                 }),
             )
             .await
             .map_err(|e| route_err("Runtime.evaluate failed", e))?;
         reply
-            .pointer("/result/value")
+            .pointer_mut("/result/value")
             .filter(|v| v.is_object())
-            .cloned()
+            .map(Value::take)
             .ok_or_else(|| {
                 refuse(
                     BrowserRefusalCode::BrowserTabNotFound,
-                    format!("the page in {tab_id} did not answer the change mark"),
+                    format!("the page in {tab_id} did not answer the {observation}"),
                 )
             })
     }

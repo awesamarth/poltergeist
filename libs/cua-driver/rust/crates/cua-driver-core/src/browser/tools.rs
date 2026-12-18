@@ -722,6 +722,11 @@ impl GetBrowserStateTool {
                         "enum": ["mark"],
                         "description": "Snapshot mode only (jevdrive fork). \"mark\": no snapshot; return the tab's URL and how its page changed since the previous mark (DOM mutations, layout shifts, scrolls, resizes; open shadow roots included, iframe documents not), then start counting again. `fresh: true` means nothing was counting before this call (counts unknown)."
                     },
+                    "links": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "With target_id and tab_id, return up to 5000 unique rendered links from the top document and open shadow roots instead of a snapshot. Cannot be combined with watch."
+                    },
                     "snapshot_format": {
                         "type": "string",
                         "enum": ["dom_refs_v1", "semantic_v2"],
@@ -871,6 +876,14 @@ impl Tool for GetBrowserStateTool {
                 return ToolResult::error("Field include_snapshot has wrong type: expected boolean")
             }
         };
+        let links = match args.get("links") {
+            None => false,
+            Some(Value::Bool(links)) => *links,
+            Some(_) => return invalid_browser_state_arguments("links must be a boolean"),
+        };
+        if links && present(&args, "watch") {
+            return invalid_browser_state_arguments("links and watch are mutually exclusive");
+        }
         // Snapshot mode: target_id (+ tab_id) — uses existing capabilities.
         if let Some(target_id) = args.opt_str("target_id") {
             let session = match require_explicit_session(&args) {
@@ -890,6 +903,14 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            if links {
+                return match self.engine.links(&session, &target_id, &tab_id).await {
+                    Ok(reply) => {
+                        ToolResult::text(format!("links for {tab_id}")).with_structured(reply)
+                    }
+                    Err(refusal) => refusal.to_tool_result(),
+                };
+            }
             if let Some(watch) = args.opt_str("watch") {
                 if watch != "mark" {
                     return invalid_browser_state_arguments("watch must be \"mark\"");
@@ -1092,6 +1113,9 @@ impl Tool for GetBrowserStateTool {
 
         // Bind mode: pid + window_id. Binding never captures, so a capture
         // request refuses instead of silently returning no image.
+        if links {
+            return invalid_browser_state_arguments("links requires target_id and tab_id");
+        }
         if include_screenshot {
             return invalid_browser_state_arguments(
                 "include_screenshot requires snapshot mode: call get_browser_state \
@@ -4973,6 +4997,30 @@ mod tests {
             assert_eq!(s["status"], "refused", "{s}");
             assert_eq!(s["refusal"]["code"], code, "{s}");
         }
+    }
+
+    #[tokio::test]
+    async fn links_requires_a_boolean_and_cannot_be_combined_with_watch() {
+        for (links, detail) in [
+            (json!("true"), "links must be a boolean"),
+            (json!(true), "links and watch are mutually exclusive"),
+        ] {
+            assert_eq!(
+                invalid_arguments_detail(json!({
+                    "target_id": "bt-fixture",
+                    "tab_id": "tab-fixture",
+                    "session": "browser-run",
+                    "links": links,
+                    "watch": "mark",
+                }))
+                .await,
+                detail
+            );
+        }
+        assert_eq!(
+            invalid_arguments_detail(json!({"links": true})).await,
+            "links requires target_id and tab_id"
+        );
     }
 
     #[tokio::test]
