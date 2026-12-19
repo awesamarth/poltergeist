@@ -1071,6 +1071,11 @@ impl Tool for GetWindowStateTool {
         if display_only {
             cua_driver_core::window_state_view::mark_display_only(&mut structured);
         }
+        // Where typed keys would go: the role of the app's focused element (AXTextField, AXTextArea, ...).
+        // One AX read. Callers check it before sending a plain key that would type into a field.
+        if let Some(role) = focused_role_of_pid(pid) {
+            structured["focused_role"] = serde_json::json!(role);
+        }
         if !observation_only {
             let focus_probe = || focused_element_description(pid, tree_result.as_ref());
             cua_driver_core::window_state_view::apply(
@@ -1102,6 +1107,16 @@ impl Tool for GetWindowStateTool {
 /// Describe the app's focused UI element as `[N] Role "title"` when it is one
 /// of the indexed rows of this walk. Called only for a `since` read that found
 /// no change.
+fn focused_role_of_pid(pid: i32) -> Option<String> {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    unsafe {
+        let focused = crate::ax::bindings::focused_element_of_pid(pid)?;
+        let role = crate::ax::bindings::copy_string_attr(focused, "AXRole");
+        CFRelease(focused as CFTypeRef);
+        role
+    }
+}
+
 fn focused_element_description(
     pid: i32,
     tree: Option<&crate::ax::tree::TreeWalkResult>,
