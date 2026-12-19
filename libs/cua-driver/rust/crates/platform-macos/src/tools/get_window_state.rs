@@ -1076,6 +1076,11 @@ impl Tool for GetWindowStateTool {
         if let Some(role) = focused_role_of_pid(pid) {
             structured["focused_role"] = serde_json::json!(role);
         }
+        // The app's focused window (its own id, a sheet's or dialog's included): a caller reading one window
+        // learns from the same read that the app has moved on to another (a dialog an action opened).
+        if let Some(focused) = crate::ax::bindings::focused_window_id_of_pid(pid) {
+            structured["focused_window_id"] = serde_json::json!(focused.own);
+        }
         if !observation_only {
             let focus_probe = || focused_element_description(pid, tree_result.as_ref());
             cua_driver_core::window_state_view::apply(
