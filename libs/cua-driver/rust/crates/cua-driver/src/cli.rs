@@ -700,6 +700,21 @@ fn mcp_command(
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
+/// Poltergeist (this fork) has no self-update, skill, extension or perception downloads: those fetch
+/// Cua Driver's own releases and artifacts. jevdrive setup installs and updates Poltergeist.
+fn poltergeist_unavailable(args: &[String]) -> Option<String> {
+    if !crate::bundle::is_local_installation() {
+        return None;
+    }
+    let command = args.iter().find(|arg| !arg.starts_with('-'))?;
+    matches!(command.as_str(), "update" | "check-update" | "skills" | "extension" | "perception").then(|| {
+        format!(
+            "Poltergeist has no `{command}`: it is installed and updated by `jevdrive setup`. \
+             Cua Driver itself is at https://github.com/trycua/cua."
+        )
+    })
+}
+
 pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -724,6 +739,10 @@ pub fn parse_command() -> Command {
                 process::exit(64);
             }
         }
+    }
+    if let Some(error) = poltergeist_unavailable(&args) {
+        eprintln!("{error}");
+        process::exit(64);
     }
     if let Some(error) = removed_option_error(&args) {
         eprintln!("{error}");
