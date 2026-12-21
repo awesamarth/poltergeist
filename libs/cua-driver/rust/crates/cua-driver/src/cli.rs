@@ -700,6 +700,15 @@ fn mcp_command(
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
+/// The product's name in messages: Poltergeist for this fork's app, else Cua Driver.
+fn product_name() -> &'static str {
+    if crate::bundle::is_local_installation() {
+        "Poltergeist"
+    } else {
+        "Cua Driver"
+    }
+}
+
 /// Poltergeist (this fork) has no self-update, skill, extension or perception downloads: those fetch
 /// Cua Driver's own releases and artifacts. jevdrive setup installs and updates Poltergeist.
 fn poltergeist_unavailable(args: &[String]) -> Option<String> {
@@ -4391,7 +4400,7 @@ fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String,
             );
         }
         (
-            "Couldn't read Cua Driver's permissions: the app didn't answer.".to_owned(),
+            format!("Couldn't read {}'s permissions: the app didn't answer.", product_name()),
             format!("run `{cli_name} permissions grant`, which opens a guide and checks again."),
         )
     }
@@ -4404,7 +4413,7 @@ fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String,
             );
         }
         (
-            "Couldn't read Cua Driver's permissions: Cua Driver isn't running.".to_owned(),
+            format!("Couldn't read {0}'s permissions: {0} isn't running.", product_name()),
             format!("start it with `{cli_name} serve`, then run this again."),
         )
     }
@@ -4530,7 +4539,7 @@ fn permission_grant_direct_capture_history(before: &serde_json::Value) -> String
             "A test screenshot had already worked on {day}, so macOS may not have asked again."
         ),
         None => {
-            "This is the first working test screenshot recorded for this Cua Driver.".to_owned()
+            format!("This is the first working test screenshot recorded for this {}.", product_name())
         }
     }
 }
@@ -4781,7 +4790,7 @@ fn run_permissions_grant() {
                  System Settings. Turn its switch on there."
             );
         } else {
-            println!("Opening Cua Driver to set up its permissions.");
+            println!("Opening {} to set up its permissions.", product_name());
             println!(
                 "A small window walks you through two switches in System Settings: \
                  Accessibility, then Screen Recording. This command continues by itself."
@@ -4883,9 +4892,10 @@ fn run_permissions_grant() {
 
         println!("\nAccessibility and Screen Recording are on.");
         println!(
-            "Last check: macOS may ask whether Cua Driver can take screenshots without \
-             showing a picker each time. Click Allow. Cua Driver records screen video only, \
-             never audio, and this gives it no access to your browser data."
+            "Last check: macOS may ask whether {0} can take screenshots without \
+             showing a picker each time. Click Allow. {0} records screen video only, \
+             never audio, and this gives it no access to your browser data.",
+            product_name()
         );
         println!("Taking a test screenshot…");
 
@@ -4917,7 +4927,7 @@ fn run_permissions_grant() {
                 println!("\n{}", permission_grant_direct_capture_history(before));
             }
             println!("`{cli_name} permissions status` now shows when this check last worked.");
-            println!("✅ All set. Cua Driver can now use this Mac.");
+            println!("✅ All set. {} can now use this Mac.", product_name());
             return;
         }
 
