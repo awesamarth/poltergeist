@@ -900,7 +900,27 @@ async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
 /// macOS 27 and later answer EPERM when an app without Full Disk Access or a
 /// per-app grant reads a protected browser profile folder, root and
 /// LaunchAgents included.
-const PROFILE_PROTECTION_HINT: &str = "on macOS 27 and later, reading this browser's profile folder needs Full Disk Access or a per-app grant; in System Settings → Privacy & Security → Full Disk Access, click + and choose /Applications/CuaDriver.app, turn its switch on, and restart the daemon, or attach from `cua-driver mcp --direct` in an app that has it";
+/// Names the app bundle and CLI actually running (Cua Driver, or a fork such
+/// as Poltergeist), so the user turns the switch on for the right app.
+fn profile_protection_hint() -> String {
+    let exe = std::env::current_exe().ok();
+    let app = exe
+        .as_deref()
+        .and_then(|p| p.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "/Applications/CuaDriver.app".to_owned());
+    let cli = exe
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cua-driver".to_owned());
+    format!(
+        "on macOS 27 and later, reading this browser's profile folder needs a per-app grant or Full Disk Access; \
+         allow this browser for {app} when macOS asks (or in System Settings → Privacy & Security), or in \
+         Full Disk Access click + and choose {app} and turn its switch on; then restart the daemon, or attach \
+         from `{cli} mcp --direct` in an app that has it"
+    )
+}
 
 fn devtools_active_port_read_refusal(error: &std::io::Error) -> BrowserRefusal {
     let message = format!("could not read the browser's DevToolsActivePort file: {error}");
@@ -909,12 +929,12 @@ fn devtools_active_port_read_refusal(error: &std::io::Error) -> BrowserRefusal {
     }
     BrowserRefusal::new(
         BrowserRefusalCode::BrowserRouteUnavailable,
-        format!("{message}; {PROFILE_PROTECTION_HINT}"),
+        format!("{message}; {}", profile_protection_hint()),
     )
     .with_detail(serde_json::json!({
         "resource": "browser_profile",
         "os_error": libc::EPERM,
-        "hint": PROFILE_PROTECTION_HINT,
+        "hint": profile_protection_hint(),
     }))
 }
 
@@ -2158,7 +2178,7 @@ mod tests {
         let detail = protected.detail.expect("an EPERM denial carries detail");
         assert_eq!(detail["resource"], "browser_profile");
         assert_eq!(detail["os_error"], libc::EPERM);
-        assert_eq!(detail["hint"], PROFILE_PROTECTION_HINT);
+        assert_eq!(detail["hint"], profile_protection_hint());
 
         let mode_bits =
             devtools_active_port_read_refusal(&std::io::Error::from_raw_os_error(libc::EACCES));
