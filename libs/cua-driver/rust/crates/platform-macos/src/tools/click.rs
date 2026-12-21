@@ -2335,8 +2335,34 @@ fn prime_key_window_for_background_press(pid: i32, window_id: u32, action: &str)
     if press_needs_key_window(action, apps::frontmost_pid(), pid, native)
         && crate::input::skylight::activate_without_raise_with(pid, window_id, false)
     {
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        await_app_active(pid, KEY_PRIME_CAP);
     }
+}
+
+/// The longest wait for an app to take the focus record (the old fixed settle).
+const KEY_PRIME_CAP: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Wait until the app reports itself active (`AXFrontmost`), which it does once
+/// AppKit has handled the focus record: ~8 ms for an inactive TextEdit, at once
+/// for an app an earlier press already primed. Measured (Dec 21) that nothing
+/// else in the app's key state changes during the old fixed 80 ms, so this
+/// replaces that sleep. Gives up after `cap`.
+fn await_app_active(pid: i32, cap: std::time::Duration) {
+    use crate::ax::bindings::{copy_bool_attr, AXUIElementCreateApplication};
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        std::thread::sleep(cap);
+        return;
+    }
+    // A hung app must not hold the press past the cap.
+    unsafe { crate::ax::bindings::AXUIElementSetMessagingTimeout(app, 0.05) };
+    let deadline = std::time::Instant::now() + cap;
+    while unsafe { copy_bool_attr(app, "AXFrontmost") } != Some(true)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    unsafe { CFRelease(app as CFTypeRef) };
 }
 
 /// Quiet time after an `AXPress` before the driver asks a web field for focus.
