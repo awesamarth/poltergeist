@@ -17,7 +17,7 @@ use std::path::PathBuf;
 /// Namespace of the released product.
 pub const RELEASE_NAMESPACE: &str = "cua-driver";
 /// Namespace of the explicitly installed source build.
-pub const LOCAL_NAMESPACE: &str = "cua-driver-local";
+pub const LOCAL_NAMESPACE: &str = "poltergeist";
 
 /// Overrides every product-home location that honors it.
 const DRIVER_HOME_OVERRIDE: &str = "CUA_DRIVER_RS_HOME";

@@ -520,7 +520,7 @@ impl Tool for LaunchAppTool {
 }
 
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
-    matches!(bundle_id, "com.trycua.driver" | "com.trycua.driver.local")
+    matches!(bundle_id, "com.trycua.driver" | "com.trycua.driver.local" | "com.awesamarth.poltergeist")
 }
 
 fn protected_host_launch_refusal() -> ToolResult {

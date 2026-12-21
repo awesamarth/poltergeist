@@ -2052,7 +2052,7 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
 #[cfg(target_os = "macos")]
 fn launch_agent_label() -> &'static str {
     if crate::bundle::is_local_installation() {
-        "com.trycua.cua-driver-local"
+        "com.awesamarth.poltergeist"
     } else {
         "com.trycua.cua-driver"
     }

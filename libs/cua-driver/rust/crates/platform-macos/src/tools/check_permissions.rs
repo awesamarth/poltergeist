@@ -47,8 +47,8 @@ pub async fn request_from_launchservices_host(
 }
 
 fn driver_bundle_id_for_executable(executable: &str) -> Option<&'static str> {
-    if executable.contains("/CuaDriverLocal.app/Contents/MacOS/") {
-        Some("com.trycua.driver.local")
+    if executable.contains("/Poltergeist.app/Contents/MacOS/") {
+        Some("com.awesamarth.poltergeist")
     } else if executable.contains("/CuaDriver.app/Contents/MacOS/") {
         Some("com.trycua.driver")
     } else {
@@ -74,7 +74,7 @@ fn direct_capture_evidence_store_for_identity(
     }
     let bundle_id = driver_bundle_id_for_executable(executable)?;
     let state_directory = match bundle_id {
-        "com.trycua.driver.local" => ".cua-driver-local",
+        "com.awesamarth.poltergeist" => ".poltergeist",
         "com.trycua.driver" => ".cua-driver",
         _ => return None,
     };
@@ -670,9 +670,9 @@ mod tests {
         );
         assert_eq!(
             driver_bundle_id_for_executable(
-                "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+                "/Applications/Poltergeist.app/Contents/MacOS/poltergeist-driver"
             ),
-            Some("com.trycua.driver.local")
+            Some("com.awesamarth.poltergeist")
         );
         assert_eq!(
             driver_bundle_id_for_executable("/Users/test/.local/bin/cua-driver-local"),

@@ -372,7 +372,7 @@ fn installed_package_helper_path() -> anyhow::Result<PathBuf> {
         std::env::var_os("CUA_DRIVER_LOCAL_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| user_home.join(".cua-driver-local"))
+            .unwrap_or_else(|| user_home.join(".poltergeist"))
     } else {
         std::env::var_os("CUA_DRIVER_HOME")
             .filter(|value| !value.is_empty())

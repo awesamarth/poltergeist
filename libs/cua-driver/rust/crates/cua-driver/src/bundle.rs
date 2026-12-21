@@ -13,16 +13,16 @@ use std::path::Path;
 use cua_driver_core::paths::{AppPaths, LOCAL_NAMESPACE, RELEASE_NAMESPACE};
 
 pub const RELEASE_CLI_NAME: &str = "cua-driver";
-pub const LOCAL_CLI_NAME: &str = "cua-driver-local";
+pub const LOCAL_CLI_NAME: &str = "poltergeist-driver";
 
 #[cfg(target_os = "macos")]
 pub const RELEASE_APP_NAME: &str = "CuaDriver";
 #[cfg(target_os = "macos")]
-pub const LOCAL_APP_NAME: &str = "CuaDriverLocal";
+pub const LOCAL_APP_NAME: &str = "Poltergeist";
 #[cfg(target_os = "macos")]
 pub const RELEASE_BUNDLE_ID: &str = "com.trycua.driver";
 #[cfg(target_os = "macos")]
-pub const LOCAL_BUNDLE_ID: &str = "com.trycua.driver.local";
+pub const LOCAL_BUNDLE_ID: &str = "com.awesamarth.poltergeist";
 
 pub(crate) fn path_is_local(path: &Path) -> bool {
     let file_name = path
@@ -33,7 +33,7 @@ pub(crate) fn path_is_local(path: &Path) -> bool {
         || file_name == format!("{LOCAL_CLI_NAME}.exe")
         || path
             .components()
-            .any(|component| component.as_os_str().to_str() == Some("CuaDriverLocal.app"))
+            .any(|component| component.as_os_str().to_str() == Some("Poltergeist.app"))
 }
 
 /// Whether this process is the explicitly-installed source-build product.
@@ -107,7 +107,7 @@ pub fn is_executable_inside_cuadriver_app() -> bool {
         .is_some_and(|path| {
             path.to_str().is_some_and(|path| {
                 path.contains("/CuaDriver.app/Contents/MacOS/")
-                    || path.contains("/CuaDriverLocal.app/Contents/MacOS/")
+                    || path.contains("/Poltergeist.app/Contents/MacOS/")
             })
         })
 }
@@ -132,10 +132,10 @@ mod tests {
     #[test]
     fn local_identity_requires_the_explicit_local_product_name() {
         assert!(path_is_local(Path::new(
-            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+            "/Applications/Poltergeist.app/Contents/MacOS/poltergeist-driver"
         )));
         assert!(path_is_local(Path::new(
-            "/dev/.cua-driver-local/cua-driver-local.exe"
+            "/dev/.poltergeist/poltergeist-driver.exe"
         )));
         assert!(!path_is_local(Path::new(
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"

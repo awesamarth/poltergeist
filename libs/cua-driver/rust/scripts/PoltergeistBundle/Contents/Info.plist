@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+    Poltergeist: the macOS app bundle for this fork of Cua Driver (https://github.com/trycua/cua, MIT).
+    A stable bundle id and signing certificate keep the macOS permissions (Accessibility, Screen
+    Recording) across updates. LSUIElement keeps it headless. Versions are stamped by
+    scripts/poltergeist-release.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.awesamarth.poltergeist</string>
+    <key>CFBundleName</key>
+    <string>Poltergeist</string>
+    <key>CFBundleDisplayName</key>
+    <string>Poltergeist</string>
+    <key>CFBundleExecutable</key>
+    <string>poltergeist-driver</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.0-dev</string>
+    <key>CFBundleVersion</key>
+    <string>0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Poltergeist reads the screen so the agent you ask can see and use the app you name.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Poltergeist uses Automation only when a requested action needs to talk to another app.</string>
+    <key>NSSupportsAutomaticTermination</key>
+    <true/>
+</dict>
+</plist>
