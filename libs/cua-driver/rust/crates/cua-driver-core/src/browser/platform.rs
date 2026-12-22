@@ -496,6 +496,11 @@ pub trait BrowserPlatform: Send + Sync {
         Ok(None)
     }
 
+    /// jevdrive fork: the app's focused native window (macOS: AXFocusedWindow), if the platform knows it.
+    async fn focused_native_window(&self, _pid: i64) -> Option<u64> {
+        None
+    }
+
     /// Prove whether `window_id` is the only native top-level window owned by
     /// `pid`. `Some(true)` is an exact platform-attested cardinality proof;
     /// `Some(false)` means another window exists; `None` means this window

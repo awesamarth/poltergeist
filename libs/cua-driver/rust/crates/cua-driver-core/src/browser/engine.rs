@@ -2081,6 +2081,7 @@ impl BrowserEngine {
         };
         let candidates = self.window_candidates(&conn).await?;
 
+        let active = active_pages(&conn, &candidates).await;
         let mut correlation = correlate(&native, &candidates, BOUNDS_TOLERANCE_PX);
         if matches!(correlation, BindingOutcome::Ambiguous(_)) {
             if let Some(windows) = self.platform.native_windows(pid).await? {
@@ -2090,6 +2091,45 @@ impl BrowserEngine {
                     &windows,
                     BOUNDS_TOLERANCE_PX,
                 );
+            }
+        }
+        // jevdrive fork: browser windows that share this window's frame (two maximized windows).
+        // Each one's selected tab is known exactly (tab strip). The focused one is the window the
+        // user is in: only its selected page has document focus while the browser is in front.
+        if let (BindingOutcome::Ambiguous(_), Some(active)) = (&correlation, &active) {
+            let near = |a: f64, b: f64| (a - b).abs() <= BOUNDS_TOLERANCE_PX;
+            let shown: Vec<&CdpWindowCandidate> = candidates
+                .iter()
+                .filter(|c| {
+                    c.cdp_window_id.and_then(|w| active.get(&w)) == Some(&c.cdp_target_id)
+                        && c.bounds.as_ref().is_some_and(|b| {
+                            near(b.x, native.bounds.x) && near(b.y, native.bounds.y)
+                                && near(b.width, native.bounds.width) && near(b.height, native.bounds.height)
+                        })
+                })
+                .collect();
+            let mut pick = None;
+            if self.platform.focused_native_window(pid).await == Some(window_id) {
+                // Focus is exclusive: one page saying so proves its window; an unreadable page
+                // (a browser page like the new tab) never contradicts it.
+                let mut focused = Vec::new();
+                for c in &shown {
+                    if probe_page(&conn, c, "document.hasFocus()").await.and_then(|v| v.as_bool()) == Some(true) {
+                        focused.push(*c);
+                    }
+                }
+                if let [c] = focused.as_slice() {
+                    pick = Some((*c).clone());
+                }
+            }
+            if pick.is_none() {
+                let mut titled = shown.iter().filter(|c| super::binding::title_matches(&native.title, &c.title));
+                if let (Some(c), None) = (titled.next(), titled.next()) {
+                    pick = Some((*c).clone());
+                }
+            }
+            if let Some(candidate) = pick {
+                correlation = BindingOutcome::Bound { candidate, quality: BindingQuality::Exact };
             }
         }
         let (candidate, quality) = match correlation {
@@ -2162,8 +2202,13 @@ impl BrowserEngine {
         // Tabs = page targets living in the bound CDP window. Selection is a
         // separate proof from native-window correlation: a representative CDP
         // target is only a window handle and must never be reported as active.
-        let mut selected_cdp_target_id =
-            selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
+        // The browser's own selected tab when it reports its tab strip; otherwise the window title.
+        let mut selected_cdp_target_id = match (&active, candidate.cdp_window_id) {
+            (Some(active), Some(window)) if active.contains_key(&window) => {
+                active.get(&window).map(String::as_str)
+            }
+            _ => selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id),
+        };
         if selected_cdp_target_id.is_none() && quality == BindingQuality::Exact {
             if let Some(window) = candidate.cdp_window_id {
                 selected_cdp_target_id =
@@ -3742,6 +3787,63 @@ impl BrowserEngine {
     }
 }
 
+/// jevdrive fork: each browser window's selected tab, from the browser's own tab strip
+/// (Chromium 150+: `embedderData.tabActive` on "tab" targets), as CDP window id -> page target id.
+/// A tab target shows the URL and title of its page, so within one window that pair names the
+/// page; two identical tabs in one window name none (that window is left out). None when the
+/// browser does not report the tab strip.
+async fn active_pages(
+    conn: &CdpConnection,
+    pages: &[CdpWindowCandidate],
+) -> Option<std::collections::HashMap<i64, String>> {
+    let tabs = conn
+        .call(
+            None,
+            "Target.getTargets",
+            json!({ "filter": [{ "type": "tab", "exclude": false }, { "exclude": true }] }),
+        )
+        .await
+        .ok()?;
+    let infos = tabs.get("targetInfos")?.as_array()?;
+    if !infos.iter().any(|t| t.get("embedderData").is_some()) {
+        return None;
+    }
+    let mut out = std::collections::HashMap::new();
+    let mut unclear = std::collections::HashSet::new();
+    for t in infos {
+        if t.pointer("/embedderData/tabActive").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(id) = t.get("targetId").and_then(Value::as_str) else { continue };
+        let (url, title) = (t["url"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""));
+        let Some(window) = conn
+            .call(None, "Browser.getWindowForTarget", json!({ "targetId": id }))
+            .await
+            .ok()
+            .and_then(|w| w.get("windowId").and_then(Value::as_i64))
+        else {
+            continue;
+        };
+        let mut same = pages
+            .iter()
+            .filter(|p| p.cdp_window_id == Some(window) && p.url == url && p.title == title);
+        match (same.next(), same.next()) {
+            // Two selected tabs in one window (split view) leave it unknown too.
+            (Some(p), None) if !unclear.contains(&window) => {
+                if out.insert(window, p.cdp_target_id.clone()).is_some() {
+                    out.remove(&window);
+                    unclear.insert(window);
+                }
+            }
+            _ => {
+                out.remove(&window);
+                unclear.insert(window);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Same-title tabs (even identical URLs) cannot be distinguished by the native
 /// window title. Probe only those contenders in this already-bound window.
 /// Never activate a page. Unreadable, missing or multiple winners prove nothing.
@@ -3777,6 +3879,15 @@ async fn visible_title_match<'a>(
 /// Temporary, read-only CDP attachment. Don't install dialog listeners or use
 /// page-world JS to decide which tab a later mutation may target.
 async fn probe_tab_visibility(conn: &CdpConnection, tab: &CdpWindowCandidate) -> Option<bool> {
+    match probe_page(conn, tab, "document.visibilityState").await?.as_str()? {
+        "visible" => Some(true),
+        "hidden" => Some(false),
+        _ => None,
+    }
+}
+
+/// One read-only expression in an isolated world of the tab's page.
+async fn probe_page(conn: &CdpConnection, tab: &CdpWindowCandidate, expression: &str) -> Option<Value> {
     use std::time::Duration;
     const LIMIT: Duration = Duration::from_millis(500);
     if !tab.url.starts_with("https://") && !tab.url.starts_with("http://") {
@@ -3822,17 +3933,13 @@ async fn probe_tab_visibility(conn: &CdpConnection, tab: &CdpWindowCandidate) ->
                 "Runtime.evaluate",
                 json!({
                     "contextId": world.get("executionContextId")?.as_i64()?,
-                    "expression": "document.visibilityState",
+                    "expression": expression,
                     "returnByValue": true
                 }),
             )
             .await
             .ok()?;
-        match result.pointer("/result/value")?.as_str()? {
-            "visible" => Some(true),
-            "hidden" => Some(false),
-            _ => None,
-        }
+        result.pointer("/result/value").cloned()
     };
     let visible = tokio::time::timeout(LIMIT, read).await.ok().flatten();
     let _ = conn

@@ -1344,6 +1344,16 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Ok(native_browser_window(window))
     }
 
+    async fn focused_native_window(&self, pid: i64) -> Option<u64> {
+        let pid = i32::try_from(pid).ok()?;
+        tokio::task::spawn_blocking(move || {
+            crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| u64::from(w.own))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn native_windows(
         &self,
         pid: i64,

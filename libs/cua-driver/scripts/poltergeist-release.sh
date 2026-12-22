@@ -2,6 +2,9 @@
 # Build Poltergeist.app (this fork of Cua Driver) for Apple Silicon and pack it for a GitHub release.
 #
 #   scripts/poltergeist-release.sh <version>        e.g. 0.1.0
+#   POLTERGEIST_FAST=1 scripts/poltergeist-release.sh <version>
+#       local test build: no whole-program optimization, parallel and incremental codegen (seconds
+#       instead of minutes for a small change; a little slower at runtime). Never for a release.
 #
 # Signs with the "Poltergeist (awesamarth)" certificate from the login keychain (override with
 # POLTERGEIST_SIGN_IDENTITY=<sha1>). Every release signed with the same certificate keeps users' macOS
@@ -21,7 +24,14 @@ IDENTITY="${POLTERGEIST_SIGN_IDENTITY:-$(security find-identity -p codesigning |
 
 SHA="$(git -C "$RUST" rev-parse HEAD)"
 git -C "$RUST" diff --quiet HEAD -- . || SHA="$SHA-dirty"
-(cd "$RUST" && CUA_DRIVER_SOURCE_SHA="$SHA" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p cua-driver)
+if [ -n "${POLTERGEIST_FAST:-}" ]; then
+  TARGET_DIR="$TARGET_DIR-fast"
+  (cd "$RUST" && CUA_DRIVER_SOURCE_SHA="$SHA" CARGO_TARGET_DIR="$TARGET_DIR" CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_INCREMENTAL=true cargo build --release -p cua-driver)
+  VERSION="$VERSION-fast"
+else
+  (cd "$RUST" && CUA_DRIVER_SOURCE_SHA="$SHA" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p cua-driver)
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
