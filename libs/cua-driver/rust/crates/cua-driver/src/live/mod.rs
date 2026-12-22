@@ -1184,11 +1184,6 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
 }
 
 fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
-    // Typed envelopes would bypass this transport's turn and preview rules.
-    ensure!(
-        !crate::mcp_envelope::configured()?,
-        "the live computer tool cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
-    );
     let target = match pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),

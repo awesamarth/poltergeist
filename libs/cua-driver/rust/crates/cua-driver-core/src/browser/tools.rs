@@ -24,7 +24,6 @@ use crate::tool_args::ArgsExt;
 
 use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
-use super::download::BrowserDownloadTool;
 use super::engine::{
     BrowserEngine, BrowserTabScreenshot, CaptureTabScreenshotError, TabScreenshotRequest,
     ViewportClip, DIALOG_SUBSCRIPTION_TIMEOUT,
@@ -50,13 +49,10 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
     registry.register(Box::new(BrowserOpenTabTool::new(engine.clone())));
     registry.register(Box::new(BrowserCloseTabTool::new(engine.clone())));
-    registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
     registry.register(Box::new(BrowserSelectTool::new(engine.clone())));
     registry.register(Box::new(BrowserDialogTool::new(engine.clone())));
-    registry.register(Box::new(BrowserSetInputFilesTool::new(engine.clone())));
-    registry.register(Box::new(BrowserDownloadTool::new(engine.clone())));
     registry.register(Box::new(BrowserPointerTool::new(engine.clone())));
 }
 

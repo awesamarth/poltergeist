@@ -3,18 +3,14 @@
 
 //! MCP tool implementations for macOS.
 
-mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod click;
-mod clipboard;
 mod double_click;
-mod drag;
 mod get_window_state;
 mod hotkey;
 mod invoke_menu;
-mod kill_app;
 mod launch_app;
 mod list_apps;
 mod list_windows;
@@ -24,7 +20,6 @@ mod press_key;
 mod right_click;
 mod scroll;
 mod set_value;
-pub(crate) mod set_window_frame;
 mod type_text;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot
@@ -32,20 +27,13 @@ mod type_text;
 // etc.) live elsewhere under CuaDriverCore::Capture and are reached
 // through GetWindowStateTool.
 mod check_permissions;
-mod cursor_tools;
-mod desktop_pointer_guard;
-mod get_accessibility_tree;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
 pub(crate) mod get_screen_size;
 pub(crate) mod health_report;
-mod move_cursor;
-mod page;
+pub(crate) mod set_window_frame;
+mod cursor_tools;
+mod desktop_pointer_guard;
 mod pixel_route;
 pub(crate) mod px_frame;
-mod set_config;
-mod zoom;
 
 use cua_driver_core::{
     tool::{Tool, ToolRegistry},
@@ -1654,17 +1642,7 @@ pub fn register_all(
     registry.register(Box::new(get_window_state::GetWindowStateTool::new(
         state.clone(),
     )));
-    registry.register(Box::new(
-        cua_driver_core::expectation::VerifyStateTool::new(Arc::new(
-            cua_driver_core::expectation::ToolObservationProvider::new(
-                Arc::new(list_windows::ListWindowsTool),
-                Arc::new(get_window_state::GetWindowStateTool::new(state.clone())),
-            ),
-        )),
-    ));
     registry.register(Box::new(launch_app::LaunchAppTool));
-    registry.register(Box::new(kill_app::KillAppTool));
-    registry.register(Box::new(agent_display::AgentDisplayTool));
     let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
     registry.register(pid_window_guarded(
         bring_to_front::BringToFrontTool,
@@ -1682,10 +1660,6 @@ pub fn register_all(
     ));
     registry.register(pid_window_guarded(
         right_click::RightClickTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
-        drag::DragTool::new(state.clone()),
         &pid_window_candidates,
     ));
     registry.register(pid_keyboard_guarded(
@@ -1708,61 +1682,17 @@ pub fn register_all(
         scroll::ScrollTool::new(state.clone()),
         &pid_window_candidates,
     ));
-    cua_driver_core::clipboard::register_clipboard_tools(
-        registry,
-        Arc::new(clipboard::MacosClipboard::new()),
-    );
     // The standalone `screenshot` tool was removed in #1692. Window capture
     // now comes from `get_window_state` (tree plus screenshot by default), while
     // `get_desktop_state` handles explicit full-display capture. `capture_mode`
     // is deprecated and ignored. `compat` no longer gates a tool swap here.
     let _ = compat;
-    registry.register(Box::new(get_screen_size::GetScreenSizeTool));
-    registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(get_cursor_position::GetCursorPositionTool));
-    registry.register(Box::new(move_cursor::MoveCursorTool::new(state.clone())));
     registry.register(Box::new(cursor_tools::SetAgentCursorEnabledTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorMotionTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorThemeTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
         state.clone(),
     )));
     registry.register(Box::new(check_permissions::CheckPermissionsTool::new(
         state.clone(),
     )));
-    // `health_report` — single-call end-to-end diagnostics. Stable
-    // schema_version="1" contract aimed at downstream consumers who must
-    // not have to know cua-driver internals. Provider is platform-specific; tool plumbing is in
-    // `cua_driver_core::health_report`.
-    registry.register(Box::new(
-        cua_driver_core::health_report::HealthReportTool::new(Arc::new(
-            health_report::MacosHealthProvider,
-        )),
-    ));
-    registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
-    registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(
-        get_accessibility_tree::GetAccessibilityTreeTool::new(state.clone()),
-    ));
-    registry.register(Box::new(zoom::ZoomTool {
-        state: state.clone(),
-    }));
-    // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
-    // its Apple-Events / CDP / AX-tree backend here.
-    registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
-        page::MacOsPageBackend::new(state.clone()),
-    ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         Arc::new(crate::browser::MacOsBrowserPlatform::new(
             state.cursor_registry.clone(),
@@ -1771,8 +1701,7 @@ pub fn register_all(
         registry.protected_resource_ownership(),
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
-    // Recording / replay + session-lifecycle tools are platform-independent.
-    registry.register_recording_tools();
+    // Session-lifecycle tools are platform-independent.
     registry.register_session_tools();
 }
 

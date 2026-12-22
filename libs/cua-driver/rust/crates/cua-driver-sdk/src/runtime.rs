@@ -676,16 +676,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     if let Some(register_host_tools) = options.register_host_tools {
         register_host_tools(&mut registry);
     }
-    let perception_registered = registry.tools_list()["tools"]
-        .as_array()
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                tool.get("name").and_then(Value::as_str) == Some("parse_visual_regions")
-            })
-        });
-    if !perception_registered {
-        registry.register_perception_tool(crate::configured_perception_client());
-    }
     let recording = Arc::downgrade(&registry.recording);
     let recording_session_end = cua_driver_core::session::register_scoped_fallible_session_end_hook(
         "recording",

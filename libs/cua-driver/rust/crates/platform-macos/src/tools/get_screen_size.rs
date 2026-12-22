@@ -1,59 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::GetScreenSizeInput;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_input,
-};
-use serde_json::Value;
-
-pub struct GetScreenSizeTool;
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        // Matches `GetScreenSizeTool.swift` description verbatim.
-        name: "get_screen_size".into(),
-        description: "Return the logical size of the main display in points plus its backing \
-            scale factor. Agents click in points; Retina displays have scale_factor 2.0. \
-            Requires no TCC permissions."
-            .into(),
-        input_schema: serde_json::json!({"type":"object","properties":{
-            "session": cua_driver_core::tool_schema::session_schema()
-        },"additionalProperties":false}),
-        read_only: true,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    })
-}
-
-#[async_trait]
-impl Tool for GetScreenSizeTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if let Err(result) = parse_typed_input::<GetScreenSizeInput>("get_screen_size", args) {
-            return result;
-        }
-        match main_screen_size() {
-            Some((w, h, scale)) => {
-                // Matches Swift text format 1:1.
-                ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x"))
-                    .with_structured(serde_json::json!({
-                        "width": w, "height": h, "scale_factor": scale,
-                    }))
-            }
-            None => ToolResult::error("No main display detected."),
-        }
-    }
-}
+//! Main-display geometry helpers.
 
 /// Returns `(width_points, height_points, backing_scale_factor)` from
 /// CoreGraphics — safe to call from any thread (no AppKit main-thread requirement).

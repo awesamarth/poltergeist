@@ -1885,7 +1885,6 @@ impl ToolRegistry {
         self.register(Box::new(GetSessionTool));
         self.register(Box::new(ListSessionsTool));
         self.register(Box::new(EndSessionTool));
-        self.register(Box::new(crate::guide::GetGuideTool));
         self.register_batch_tools();
     }
 

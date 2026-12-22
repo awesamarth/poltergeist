@@ -26,7 +26,7 @@ use cua_driver_core::daemon::{
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use thiserror::Error;
 
 mod abi;
@@ -58,30 +58,6 @@ pub use remote_mcp::{
 use runtime::RuntimeOptions;
 use service_session::ServiceSessionClient;
 use worker::{ActionCompletion, PrivateWorkerClient};
-
-static PERCEPTION_CLIENT_RESOLVER: OnceLock<
-    Arc<dyn cua_driver_core::perception_client::PerceptionClientResolver>,
-> = OnceLock::new();
-
-/// Configure the binary-owned resolver for optional installed perception.
-/// Every runtime consults it per `parse_visual_regions` request, so extension
-/// install, update, and removal take effect on a running Driver. Language SDKs
-/// without a binary host retain the typed unavailable tool.
-#[doc(hidden)]
-pub fn configure_perception_client_resolver(
-    resolver: Arc<dyn cua_driver_core::perception_client::PerceptionClientResolver>,
-) {
-    let _ = PERCEPTION_CLIENT_RESOLVER.set(resolver);
-}
-
-pub(crate) fn configured_perception_client(
-) -> cua_driver_core::perception_client::PerceptionClientHandle {
-    use cua_driver_core::perception_client::{PerceptionClient, PerceptionClientHandle};
-    PERCEPTION_CLIENT_RESOLVER.get().map_or_else(
-        || PerceptionClientHandle::fixed(PerceptionClient::unavailable()),
-        |resolver| PerceptionClientHandle::live(resolver.clone()),
-    )
-}
 
 fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(

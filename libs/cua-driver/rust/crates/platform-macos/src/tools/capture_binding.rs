@@ -48,22 +48,6 @@ impl MacCaptureBindings {
         )
     }
 
-    pub(super) fn publish_desktop(
-        &self,
-        args: &serde_json::Value,
-        png_bytes: Vec<u8>,
-        encoded_dimensions: (u32, u32),
-        native_dimensions: (u32, u32),
-    ) -> Result<String, ToolResult> {
-        self.publish(
-            args,
-            CaptureTarget::PrimaryDesktop,
-            png_bytes,
-            encoded_dimensions,
-            native_dimensions,
-        )
-    }
-
     fn publish(
         &self,
         args: &serde_json::Value,

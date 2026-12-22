@@ -14,8 +14,9 @@ use core_foundation::{
 };
 use core_graphics::display::CGDisplay;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::fmt::Write;
 use std::{
-    fmt::Write,
     path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard},
 };
@@ -192,12 +193,7 @@ impl Journal {
         }
     }
 
-    pub(crate) fn describe(&self, text: &mut String) {
-        if !self.entries.is_empty() {
-            self.describe_on(text, &ReturnScreens::current(&virtual_display::list()));
-        }
-    }
-
+    #[cfg(test)]
     fn describe_on(&self, text: &mut String, screens: &ReturnScreens) {
         for e in &self.entries {
             let _ = write!(

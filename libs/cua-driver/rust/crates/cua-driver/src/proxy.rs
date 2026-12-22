@@ -47,16 +47,6 @@ pub async fn run_direct(
 ) -> anyhow::Result<()> {
     let direct = DirectTransport::open(driver).await?;
     let sdk = direct.sdk.clone();
-    if crate::mcp_envelope::configured()? {
-        let result = crate::mcp_envelope::run(
-            sdk.clone(),
-            BufReader::new(tokio::io::stdin()),
-            tokio::io::stdout(),
-        )
-        .await;
-        sdk.shutdown().await.map_err(anyhow::Error::msg)?;
-        return result;
-    }
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -307,10 +297,6 @@ pub async fn run_proxy(
 ) -> anyhow::Result<()> {
     validate_configured_policy()?;
     check_compatibility(&socket_path).await?;
-    if crate::mcp_envelope::configured()? {
-        return crate::mcp_envelope::proxy(&socket_path).await;
-    }
-
     let surface = Surface::Tools { text_only };
     if let Some(client) = Client::connect(&socket_path, surface).await? {
         return stream::relay(&socket_path, surface, client, grants).await;
@@ -327,7 +313,7 @@ pub async fn run_proxy(
             let path = socket_path.clone();
             let grants = grants.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::cli::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
+                crate::cli::ensure_mcp_daemon(&path, &grants)
             })
             .await??;
             check_compatibility(&socket_path).await?;
