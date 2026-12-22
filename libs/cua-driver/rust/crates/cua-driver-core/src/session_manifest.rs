@@ -56,7 +56,6 @@ pub struct SessionManifest {
     clipboard_content_kinds: HashSet<String>,
     terminable_pids: HashSet<i64>,
     configuration_changes: Vec<(String, serde_json::Value)>,
-    computer_history_operations: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,18 +97,6 @@ impl SessionManifest {
 
     pub fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
-    }
-
-    /// Whether `resources.files.deny` names any path.
-    pub fn has_denied_paths(&self) -> bool {
-        !self.denied_roots.is_empty()
-    }
-
-    /// Whether `path` lies inside a `files.deny` root or contains one.
-    pub fn path_touches_denied(&self, path: &Path) -> bool {
-        self.denied_roots
-            .iter()
-            .any(|root| path_within(path, root) || path_within(root, path))
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -267,23 +254,6 @@ impl SessionManifest {
             ))
         };
         match adapter_id {
-            "computer_history" => {
-                if kind != "computer_history" {
-                    return refused();
-                }
-                let operation = resource
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| "computer history did not attest an operation".to_owned())?;
-                self.computer_history_operations
-                    .contains(operation)
-                    .then_some(())
-                    .ok_or_else(|| {
-                        format!(
-                            "computer history operation '{operation}' is outside the capability manifest"
-                        )
-                    })
-            }
             "private_observation" => match kind {
                 "window" => self.authorize_desktop_window(resource),
                 "application" => self.authorize_desktop_application(resource),
@@ -293,7 +263,6 @@ impl SessionManifest {
                 "browser_target" | "authenticated_browser_tab" => {
                     self.authorize_resource_origin(resource)
                 }
-                "session_trajectory_recording" => Ok(()),
                 _ => refused(),
             },
             "desktop_input" => match kind {
@@ -305,12 +274,7 @@ impl SessionManifest {
                 _ => refused(),
             },
             "file_transfer_and_output" => {
-                // Stopping a live recording is never refused by files.deny:
-                // its directory was checked at start, and a refused stop would
-                // leave capture running and writing there.
-                if kind != "recording_finalize" {
-                    self.refuse_denied_paths(resource)?;
-                }
+                self.refuse_denied_paths(resource)?;
                 self.authorize_file_resource(kind, resource)
             }
             "clipboard" => {
@@ -556,50 +520,10 @@ impl SessionManifest {
         kind: &str,
         resource: &serde_json::Value,
     ) -> Result<(), String> {
-        let all_allowed =
-            |values: &serde_json::Value, allowed: &HashSet<String>, roots: &[PathGrant]| {
-                values.as_array().is_some_and(|values| {
-                    !values.is_empty()
-                        && values.iter().all(|value| {
-                            value
-                                .as_str()
-                                .is_some_and(|path| path_allowed(path, allowed, roots))
-                        })
-                })
-            };
         match kind {
-            "browser_upload" => {
-                if all_allowed(
-                    &resource["canonical_paths"],
-                    &self.readable_paths,
-                    &self.readable_roots,
-                ) {
-                    Ok(())
-                } else {
-                    Err("one or more upload paths are outside the capability manifest".to_owned())
-                }
-            }
-            "trajectory_replay" => self.authorize_exact_path(
-                resource,
-                "canonical_source_directory",
-                &self.readable_paths,
-                &self.readable_roots,
-            ),
-            "browser_download" => self.authorize_exact_path(
-                resource,
-                "canonical_destination_root",
-                &self.writable_paths,
-                &self.writable_roots,
-            ),
             "screenshot_output" => self.authorize_exact_path(
                 resource,
                 "canonical_output_path",
-                &self.writable_paths,
-                &self.writable_roots,
-            ),
-            "recording_output" | "recording_finalize" => self.authorize_exact_path(
-                resource,
-                "canonical_output_directory",
                 &self.writable_paths,
                 &self.writable_roots,
             ),
@@ -609,10 +533,6 @@ impl SessionManifest {
                 &self.readable_paths,
                 &self.readable_roots,
             ),
-            // The exact dependency and confirmation bit are fixed by the
-            // typed install_ffmpeg route; the manifest's tool allow is the
-            // reviewed bounded decision.
-            "dependency_install" => Ok(()),
             _ => Err(format!(
                 "file resource kind '{kind}' is outside the capability manifest"
             )),
@@ -698,8 +618,6 @@ struct RawResources {
     processes: RawProcessResources,
     #[serde(default)]
     driver_configuration: RawDriverConfigurationResources,
-    #[serde(default)]
-    computer_history: RawComputerHistoryResources,
     #[serde(default)]
     clipboard: RawClipboardResources,
 }
@@ -823,14 +741,6 @@ struct RawDriverConfigurationResources {
 }
 
 #[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawComputerHistoryResources {
-    #[serde(default)]
-    operations: Vec<String>,
-}
-
-#[cfg(feature = "yaml")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigurationChange {
@@ -935,7 +845,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             files,
             processes,
             driver_configuration,
-            computer_history,
             clipboard,
         } = resources;
         let RawBrowserResources {
@@ -959,10 +868,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         let RawDriverConfigurationResources {
             changes: raw_configuration_changes,
         } = driver_configuration;
-        let RawComputerHistoryResources {
-            operations: raw_computer_history_operations,
-        } = computer_history;
-
         if !matches!(version, 1..=3) {
             return Err(format!(
                 "unsupported capability manifest version {}; expected 1, 2, or 3",
@@ -1141,23 +1046,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             }
             configuration_changes.push((key.to_owned(), change.value));
         }
-        if version < 3 && !raw_computer_history_operations.is_empty() {
-            return Err(
-                "computer_history resources require capability manifest version 3".to_owned(),
-            );
-        }
-        let mut computer_history_operations = HashSet::new();
-        for operation in raw_computer_history_operations {
-            let operation = operation.trim();
-            if !matches!(operation, "status" | "query") {
-                return Err(format!(
-                    "unsupported computer_history operation '{operation}'; expected status or query"
-                ));
-            }
-            if !computer_history_operations.insert(operation.to_owned()) {
-                return Err(format!("computer_history operations repeats '{operation}'"));
-            }
-        }
         if !browser_origins.is_empty() {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
                 "page",
@@ -1222,7 +1110,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             clipboard_content_kinds,
             terminable_pids,
             configuration_changes,
-            computer_history_operations,
         })
     }
 }
@@ -1686,13 +1573,13 @@ allow:
 deny:
   tools: [page]
 ask:
-  tools: [browser_download]
+  tools: [browser_close_tab]
 "#,
         )
         .unwrap();
         assert_eq!(loaded.decision("start_session"), ManifestDecision::Allow);
         assert_eq!(loaded.decision("page"), ManifestDecision::Deny);
-        assert_eq!(loaded.decision("browser_download"), ManifestDecision::Deny);
+        assert_eq!(loaded.decision("browser_close_tab"), ManifestDecision::Deny);
         assert_eq!(loaded.decision("click"), ManifestDecision::Undeclared);
     }
 
@@ -1878,7 +1765,7 @@ allow:
     - browser_prepare
     - get_window_state
     - kill_app
-    - browser_set_input_files
+    - clipboard_write
     - get_desktop_state
 "#,
             executable = executable.to_string_lossy(),
@@ -1945,8 +1832,8 @@ allow:
             .authorize_protected_resource(
                 "file_transfer_and_output",
                 &serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [input.join("nested").join("fixture.txt")]
+                    "kind": "clipboard_local_file",
+                    "canonical_source_path": input.join("nested").join("fixture.txt")
                 }),
             )
             .unwrap();
@@ -2125,7 +2012,7 @@ resources:
 allow:
   tools:
     - browser_click
-    - browser_set_input_files
+    - clipboard_write
     - kill_app
     - set_config
 "#,
@@ -2175,8 +2062,8 @@ allow:
             .authorize_protected_resource(
                 "file_transfer_and_output",
                 &serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [canonical_input]
+                    "kind": "clipboard_local_file",
+                    "canonical_source_path": canonical_input
                 }),
             )
             .unwrap();
@@ -2263,7 +2150,7 @@ resources:
         recursive: true
     deny: [{secrets_yaml}]
 allow:
-  tools: [browser_set_input_files]
+  tools: [get_window_state]
 "#
         ))
         .unwrap();
@@ -2275,70 +2162,30 @@ allow:
         // Every operation routed through the file adapter must have a row
         // here. A new path-taking operation fails this test until its
         // attested resource is shown to be fenced by files.deny.
-        let resource_for = |operation: &str, path: &str| -> Option<serde_json::Value> {
-            Some(match operation {
-                "browser_set_input_files" => serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [inside("ok.txt"), path],
-                }),
-                "browser_download" => serde_json::json!({
-                    "kind": "browser_download",
-                    "canonical_destination_root": path,
-                }),
-                "get_desktop_state[with_file_output]" | "get_window_state[with_file_output]" => {
-                    serde_json::json!({
-                        "kind": "screenshot_output",
-                        "canonical_output_path": path,
-                    })
-                }
-                "start_recording" => serde_json::json!({
-                    "kind": "recording_output",
-                    "canonical_output_directory": path,
-                }),
-                "stop_recording" => serde_json::json!({
-                    "kind": "recording_finalize",
-                    "canonical_output_directory": path,
-                }),
-                "replay_trajectory" => serde_json::json!({
-                    "kind": "trajectory_replay",
-                    "canonical_source_directory": path,
-                }),
-                "clipboard_write" => serde_json::json!({
-                    "kind": "clipboard_local_file",
-                    "content_kind": "file_url",
-                    "canonical_source_path": path,
-                }),
-                // These attest no local path.
-                "install_ffmpeg" | "install_extension" => return None,
-                other => panic!("file operation '{other}' has no files.deny coverage row; add one"),
-            })
+        let resource_for = |operation: &str, path: &str| match operation {
+            "get_desktop_state[with_file_output]" | "get_window_state[with_file_output]" => {
+                serde_json::json!({
+                    "kind": "screenshot_output",
+                    "canonical_output_path": path,
+                })
+            }
+            "clipboard_write" => serde_json::json!({
+                "kind": "clipboard_local_file",
+                "content_kind": "file_url",
+                "canonical_source_path": path,
+            }),
+            other => panic!("file operation '{other}' has no files.deny coverage row; add one"),
         };
-        let operations = crate::authorization::FILE_TRANSFER_OPERATIONS
-            .iter()
-            .copied()
-            .chain(["clipboard_write"]);
-        for operation in operations {
-            let Some(allowed) = resource_for(operation, &inside("ok.bin")) else {
-                continue;
-            };
+        for &operation in crate::authorization::FILE_TRANSFER_OPERATIONS {
+            let allowed = resource_for(operation, &inside("ok.bin"));
             loaded
                 .authorize_protected_resource("file_transfer_and_output", &allowed)
                 .unwrap_or_else(|error| panic!("{operation} outside the deny: {error}"));
             for path in [denied("key.pem"), canonical_secrets.clone()] {
-                if operation == "stop_recording" {
-                    // A live recording always stops; see refuse_denied_paths.
-                    loaded
-                        .authorize_protected_resource(
-                            "file_transfer_and_output",
-                            &resource_for(operation, &path).unwrap(),
-                        )
-                        .unwrap_or_else(|error| panic!("stop_recording {path}: {error}"));
-                    continue;
-                }
                 let error = loaded
                     .authorize_protected_resource(
                         "file_transfer_and_output",
-                        &resource_for(operation, &path).unwrap(),
+                        &resource_for(operation, &path),
                     )
                     .unwrap_err();
                 assert!(
@@ -2346,21 +2193,6 @@ allow:
                     "{operation} {path}: {error}"
                 );
             }
-        }
-
-        // A directory the tool works inside is refused when it contains a
-        // denied path, since its files are not attested one by one.
-        for operation in ["browser_download", "start_recording", "replay_trajectory"] {
-            let error = loaded
-                .authorize_protected_resource(
-                    "file_transfer_and_output",
-                    &resource_for(operation, &canonical_root).unwrap(),
-                )
-                .unwrap_err();
-            assert!(
-                error.contains("which the capability manifest files.deny denies"),
-                "{operation}: {error}"
-            );
         }
 
         // A sibling sharing the denied name as a string prefix is not inside it.
@@ -2443,41 +2275,6 @@ allow:
         )
         .unwrap_err()
         .contains("unsupported clipboard content_kind 'html'"));
-    }
-
-    #[cfg(feature = "yaml")]
-    #[test]
-    fn computer_history_resources_are_operation_scoped() {
-        let loaded = manifest(
-            r#"
-version: 3
-resources:
-  computer_history:
-    operations: [status]
-allow:
-  tools: [history_status, history_query]
-"#,
-        )
-        .unwrap();
-
-        loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "computer_history", "operation": "status"}),
-            )
-            .unwrap();
-        assert!(loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "computer_history", "operation": "query"}),
-            )
-            .is_err());
-        assert!(loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "display", "operation": "status"}),
-            )
-            .is_err());
     }
 
     #[cfg(feature = "yaml")]

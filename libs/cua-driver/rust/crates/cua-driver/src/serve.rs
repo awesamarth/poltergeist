@@ -185,21 +185,6 @@ fn release_active_proxy_sessions() {
     }
 }
 
-fn is_active_proxy_session(session: Option<&str>) -> bool {
-    session.is_some_and(|session| active_proxy_sessions().lock().unwrap().contains(session))
-}
-
-fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, session: Option<&str>) {
-    if tool_name == "browser_download" && is_active_proxy_session(session) {
-        if let Some(arguments) = args.as_object_mut() {
-            arguments.insert(
-                cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                serde_json::Value::Bool(true),
-            );
-        }
-    }
-}
-
 /// Whether `tool_name` manages session lifecycle and so must be EXEMPT from the
 /// resurrection guard. `start_session` revives an ended id (the explicit,
 /// caller-intended way to reuse one) and `end_session` is idempotent — both
@@ -366,8 +351,6 @@ pub(crate) async fn invoke_daemon_tool(
         observe_daemon_error(observation, 1);
         return DaemonResponse::err(error.to_string(), 1);
     }
-
-    inject_browser_approvals(&tool_name, &mut args, req.session_id.as_deref());
 
     let session_context = observation_transport.and_then(|transport| {
         let client_kind = match transport {
@@ -787,9 +770,7 @@ fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Va
 
 #[cfg(all(test, unix))]
 mod peer_authentication_tests {
-    use super::{
-        authenticate_unix_peer, authenticate_unix_uid, shutdown_response, DaemonRequest, ToolObservationOrigin,
-    };
+    use super::{authenticate_unix_peer, authenticate_unix_uid, shutdown_response, DaemonRequest};
 
     #[tokio::test]
     async fn same_user_unix_peer_is_accepted() {
@@ -2229,104 +2210,6 @@ fn report_not_serving(socket_path: &str, presence: DaemonPresence) {
                     "  {socket_path} exists and is not a socket; a launch cannot bind there until it is moved"
                 );
             }
-        }
-    }
-}
-
-/// `cua-driver sessions list` implementation. This is an operator surface,
-/// not an MCP tool: the daemon returns only content-free lifecycle metadata
-/// and redacts transport ownership to a short correlation id.
-pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
-    let request = DaemonRequest {
-        method: "sessions_list".to_owned(),
-        name: None,
-        args: None,
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
-    match send_request(socket_path, &request) {
-        Ok(response) if response.ok => {
-            let result = response
-                .result
-                .unwrap_or_else(|| serde_json::json!({"sessions": [], "count": 0}));
-            if json {
-                println!("{}", serde_json::to_string(&result).unwrap());
-                return;
-            }
-            let sessions = result
-                .get("sessions")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if sessions.is_empty() {
-                println!("No live sessions.");
-                return;
-            }
-            println!("STATE\tTRANSPORT\tCLIENT\tSESSION\tOWNER\tIDLE");
-            for session in sessions {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}s",
-                    session["state"].as_str().unwrap_or("unknown"),
-                    session["transport"].as_str().unwrap_or("unknown"),
-                    session["client_kind"].as_str().unwrap_or("unknown"),
-                    session["session"].as_str().unwrap_or("(implicit)"),
-                    session["owner_short_id"].as_str().unwrap_or("unknown"),
-                    session["idle_seconds"].as_u64().unwrap_or(0),
-                );
-            }
-        }
-        Ok(response) => {
-            eprintln!(
-                "{}",
-                response
-                    .error
-                    .unwrap_or_else(|| "session listing failed".to_owned())
-            );
-            std::process::exit(response.exit_code.unwrap_or(1));
-        }
-        Err(error) => {
-            eprintln!("session listing failed: {error}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Revoke one authorization/session scope or every live scope. This local
-/// control is intentionally deny-only and never accepts a grant token.
-pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
-    let request = DaemonRequest {
-        method: "revoke_authorization".to_owned(),
-        name: None,
-        args: Some(if all {
-            serde_json::json!({"all": true})
-        } else {
-            serde_json::json!({"session": session})
-        }),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
-    match send_request(socket_path, &request) {
-        Ok(response) if response.ok => {
-            let result = response.result.unwrap_or_default();
-            println!(
-                "Revoked {} authorization scope(s).",
-                result["revoked"].as_u64().unwrap_or(0)
-            );
-        }
-        Ok(response) => {
-            eprintln!(
-                "{}",
-                response
-                    .error
-                    .unwrap_or_else(|| "authorization revocation failed".to_owned())
-            );
-            std::process::exit(response.exit_code.unwrap_or(1));
-        }
-        Err(error) => {
-            eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
         }
     }
 }
@@ -3932,31 +3815,5 @@ mod service_authorization_status_tests {
             embedded["session_mode_binding"],
             "authenticated_embedded_host_connection"
         );
-    }
-}
-
-#[cfg(test)]
-mod session_boundary_tests {
-    use super::{active_proxy_sessions, inject_browser_approvals};
-    use cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG;
-    use serde_json::json;
-
-    #[test]
-    fn browser_download_approval_requires_a_live_proxy_session() {
-        // Daemon shutdown tests clear the shared proxy-session set.
-        let _guard = crate::test_runtime_lock().blocking_lock();
-        let session = "approval-boundary-test";
-        let mut raw_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut raw_download, Some(session));
-        assert!(raw_download.get(MCP_HOST_DOWNLOAD_APPROVAL_ARG).is_none());
-
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        let mut proxy_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut proxy_download, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert_eq!(proxy_download[MCP_HOST_DOWNLOAD_APPROVAL_ARG], true);
     }
 }

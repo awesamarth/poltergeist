@@ -349,7 +349,7 @@ fn permission_source(
     let responsible = responsible_pid();
     let responsible_executable = responsible.and_then(crate::windows::executable_for_pid);
     let responsible_bundle_id = responsible
-        .and_then(|pid| super::health_report::application_bundle_identifier_for_pid(pid as u32));
+        .and_then(|pid| super::system_info::application_bundle_identifier_for_pid(pid as u32));
     // Embedded mode: the driver is a child in a host app's responsibility
     // chain, so the probes already answer for the host's TCC identity.
     // This branch only ever downgrades attribution (host, never

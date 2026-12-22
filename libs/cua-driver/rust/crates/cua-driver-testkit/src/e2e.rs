@@ -1895,13 +1895,11 @@ fn semantic_action_without_point(action: &Value) -> bool {
         })
 }
 
-/// Recorder classification for a pid that has no window (see
-/// `cua_driver_core::recording::TARGET_UNAVAILABLE`).
-const NO_TARGET_WINDOW: &str = cua_driver_core::recording::TARGET_UNAVAILABLE;
+/// Classification in legacy trajectory artifacts with no target window.
+const NO_TARGET_WINDOW: &str = "target_unavailable";
 
-/// Recorder classification for state skipped because the recording was
-/// started without the accessibility tree.
-const STATE_SKIPPED_DISABLED: &str = cua_driver_core::recording::STATE_SKIPPED_DISABLED;
+/// Classification in legacy artifacts when state capture was disabled.
+const STATE_SKIPPED_DISABLED: &str = "state_capture_disabled";
 
 fn validate_capture_status(
     manifest: Option<&Value>,

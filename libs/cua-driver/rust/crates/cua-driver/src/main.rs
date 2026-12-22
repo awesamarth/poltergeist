@@ -254,14 +254,6 @@ fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     Ok(build_driver(cursor, true)?)
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
-    let driver = direct_driver()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(proxy::run_direct(driver, text_only))
-}
-
 // ── Entry point ───────────────────────────────────────────────────────────
 
 fn main() -> std::process::ExitCode {
@@ -369,10 +361,6 @@ fn dispatch() -> i32 {
         cli::Command::Status { socket, pid_file } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_status_cmd(&sp, pid_file.as_deref());
-        }
-        cli::Command::Sessions { json, socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_sessions_list_cmd(&sp, json);
         }
         cli::Command::Permissions { subcommand, json } => {
             cli::run_permissions_cmd(&subcommand, json);

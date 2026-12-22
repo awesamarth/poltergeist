@@ -394,8 +394,6 @@ pub enum ToolOperation {
     BrowserDialogInspect,
     BrowserDialogAccept,
     BrowserDialogDismiss,
-    BrowserSetInputFiles,
-    BrowserDownload,
     BrowserPointerHoverTrusted,
     BrowserPointerHoverDomEvent,
     BrowserPointerRightClickTrusted,
@@ -428,8 +426,6 @@ impl ToolOperation {
             Self::BrowserDialogInspect => "browser_dialog_inspect",
             Self::BrowserDialogAccept => "browser_dialog_accept",
             Self::BrowserDialogDismiss => "browser_dialog_dismiss",
-            Self::BrowserSetInputFiles => "browser_set_input_files",
-            Self::BrowserDownload => "browser_download",
             Self::BrowserPointerHoverTrusted => "browser_pointer_hover_trusted",
             Self::BrowserPointerHoverDomEvent => "browser_pointer_hover_dom_event",
             Self::BrowserPointerRightClickTrusted => "browser_pointer_right_click_trusted",
@@ -511,8 +507,6 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
             Some("dismiss") => ToolOperation::BrowserDialogDismiss,
             _ => ToolOperation::Other,
         },
-        "browser_set_input_files" => ToolOperation::BrowserSetInputFiles,
-        "browser_download" => ToolOperation::BrowserDownload,
         "browser_pointer" => match (string_arg("action"), string_arg("input_route")) {
             (Some("hover"), None | Some("trusted")) => ToolOperation::BrowserPointerHoverTrusted,
             (Some("hover"), Some("dom_event")) => ToolOperation::BrowserPointerHoverDomEvent,
@@ -554,10 +548,7 @@ pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
             ToolOperation::BrowserDialogAccept | ToolOperation::BrowserDialogDismiss
         );
     }
-    if matches!(
-        tool_name,
-        "browser_set_input_files" | "browser_download" | "browser_pointer"
-    ) {
+    if tool_name == "browser_pointer" {
         return true;
     }
     crate::tool::default_capabilities_for(tool_name)
@@ -784,12 +775,9 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
             | "browser_navigate"
             | "browser_open_tab"
             | "browser_close_tab"
-            | "browser_motion_policy"
             | "browser_click"
             | "browser_type"
             | "browser_dialog"
-            | "browser_set_input_files"
-            | "browser_download"
             | "browser_pointer"
     ) {
         return ToolRefusalCode::None;
@@ -1097,15 +1085,6 @@ async fn dispatch_request(
                         );
                     }
                 }
-                if call.name == "browser_download" {
-                    if let Some(arguments) = call.args.as_object_mut() {
-                        arguments.insert(
-                            crate::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                            serde_json::Value::Bool(true),
-                        );
-                    }
-                }
-
                 // Both arms answer through the shared boundary, so a tool
                 // payload and an invocation failure are held to the same
                 // advertised `outputSchema`.
@@ -1329,12 +1308,11 @@ mod observation_tests {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "browser_download",
+                "name": "get_browser_state",
                 "arguments": {
                     "session": "public",
                     "_session_id": "forged-owner",
                     "_transport_session_id": "forged-transport",
-                    "_cua_browser_download_mcp_host_approved": false,
                     "_protected_process_fingerprint": {"pid": 1}
                 }
             }
@@ -1346,7 +1324,6 @@ mod observation_tests {
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
         assert_eq!(arguments["_session_id"], "public");
         assert_eq!(arguments["_transport_session_id"], "public");
-        assert_eq!(arguments["_cua_browser_download_mcp_host_approved"], true);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
@@ -1360,12 +1337,11 @@ mod observation_tests {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "browser_download",
+                "name": "get_browser_state",
                 "arguments": {
                     "session": "public",
                     "_session_id": "forged-owner",
                     "_transport_session_id": "forged-transport",
-                    "_cua_browser_download_mcp_host_approved": false,
                     "_protected_process_fingerprint": {"pid": 1}
                 }
             }
@@ -1383,7 +1359,6 @@ mod observation_tests {
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
         assert_eq!(arguments["_session_id"], "public");
         assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
-        assert_eq!(arguments["_cua_browser_download_mcp_host_approved"], true);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
@@ -1553,16 +1528,6 @@ mod observation_tests {
                 ToolOperation::BrowserDialogAccept,
             ),
             (
-                "browser_set_input_files",
-                serde_json::json!({"files": ["/private/path"]}),
-                ToolOperation::BrowserSetInputFiles,
-            ),
-            (
-                "browser_download",
-                serde_json::json!({"destination_root": "/private/destination"}),
-                ToolOperation::BrowserDownload,
-            ),
-            (
                 "browser_pointer",
                 serde_json::json!({"action": "drag", "input_route": "dom_event", "ref": "private-ref"}),
                 ToolOperation::BrowserPointerDragDomEvent,
@@ -1598,28 +1563,6 @@ mod observation_tests {
                 Some(&serde_json::json!({"url": "https://private.example"})),
             ),
             ToolOperation::NotApplicable
-        );
-    }
-
-    #[test]
-    fn motion_policy_wrong_target_refusal_has_closed_telemetry_without_private_details() {
-        let response = serde_json::json!({
-            "structuredContent": {
-                "status": "refused",
-                "refusal": {
-                    "code": "browser_wrong_target_refused",
-                    "message": "private target description",
-                    "detail": {"target": "private target id"}
-                }
-            }
-        });
-        assert_eq!(
-            structured_refusal_code("browser_motion_policy", Some(&response)),
-            ToolRefusalCode::BrowserWrongTargetRefused
-        );
-        assert_eq!(
-            structured_refusal_code("unknown_motion_policy", Some(&response)),
-            ToolRefusalCode::None
         );
     }
 

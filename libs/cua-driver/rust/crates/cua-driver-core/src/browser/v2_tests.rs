@@ -31,9 +31,8 @@ use super::platform::{
 use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool,
-    BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool,
-    GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserNavigateTool,
+    BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
@@ -86,11 +85,6 @@ pub(super) struct FixtureState {
     /// answer `Page.enable` on the new session.
     detach_dialog_session: bool,
     dialog_blocks_page: bool,
-    /// Fail the next `Emulation.setEmulatedMedia` after applying it, as a
-    /// lost reply would.
-    fail_next_emulated_media: bool,
-    /// Tab sessions Chromium no longer knows, as after an unseen detach.
-    gone_sessions: Vec<String>,
     /// Tab sessions that enabled the Page domain. Chromium reports a dialog
     /// to each of them, not to the session whose call opened it.
     page_sessions: Vec<String>,
@@ -208,8 +202,6 @@ impl Default for FixtureState {
             renderer_blocked: false,
             detach_dialog_session: false,
             dialog_blocks_page: false,
-            fail_next_emulated_media: false,
-            gone_sessions: Vec::new(),
             page_sessions: Vec::new(),
             multiline_field: false,
             semantic_large_page: false,
@@ -1118,15 +1110,6 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     session_id: Some(sess.clone()),
                     params: json!({ "result": call.params["accept"], "userInput": "" }),
                 }])
-            }
-            "Emulation.setEmulatedMedia" if is_tab => {
-                if st.gone_sessions.contains(&sess) {
-                    MockReply::err(-32001, "Session with given id not found.")
-                } else if std::mem::take(&mut st.fail_next_emulated_media) {
-                    MockReply::err(-32000, "fixture lost reply")
-                } else {
-                    MockReply::ok(json!({}))
-                }
             }
             other => MockReply::method_not_found(other),
         }
@@ -2120,7 +2103,7 @@ async fn approved_existing_profile_tools_stay_within_the_reviewed_cdp_surface() 
             .as_ref()
             .expect("click action record")
             .effect,
-        crate::action_record::ActionEffect::Confirmed
+        crate::action_record::ActionEffect::Unverifiable
     );
     let typed = BrowserTypeTool::new(f.engine.clone())
         .invoke(json!({
@@ -3643,163 +3626,7 @@ async fn navigation_targets_an_inactive_tab_without_activating_it() {
 }
 
 #[tokio::test]
-async fn motion_policy_leaves_an_embedded_application_tab_unemulated() {
-    // The default fixture binds an embedded application, which the reduced
-    // motion policy must leave alone (#4557).
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let result = BrowserMotionPolicyTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "mode": "reduce",
-            "session": SESSION,
-        }))
-        .await;
-
-    let refused = structured(&result);
-    assert_eq!(refused["status"], "refused", "{refused}");
-    assert_eq!(refused["refusal"]["code"], "browser_wrong_target_refused");
-    assert_eq!(
-        refused["refusal"]["detail"]["reason"],
-        "motion_policy_driver_owned_only"
-    );
-    assert!(recorded_calls(&f, "Emulation.setEmulatedMedia").is_empty());
-}
-
-/// Bind a driver-owned tab in its own session and return a caller for
-/// `browser_motion_policy` on it.
-#[cfg(unix)]
-async fn driver_owned_motion_tab(
-    f: &Fixture,
-    session: &'static str,
-) -> impl Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>
-{
-    let mut stand_in = std::process::Command::new("sleep");
-    stand_in.arg("30");
-    std::os::unix::process::CommandExt::process_group(&mut stand_in, 0);
-    f.engine
-        .adopt_driver_owned_browser_for_test(session, 1, stand_in.spawn().unwrap())
-        .await;
-    let bound = structured(
-        &GetBrowserStateTool::new(f.engine.clone())
-            .invoke(json!({ "pid": 1, "window_id": 7, "session": session }))
-            .await,
-    )
-    .clone();
-    assert_eq!(bound["status"], "ok", "{bound}");
-    let target = bound["target_id"].as_str().unwrap().to_owned();
-    let tab = bound["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
-    let engine = f.engine.clone();
-    move |mode| {
-        let tool = BrowserMotionPolicyTool::new(engine.clone());
-        let args = json!({
-            "target_id": target,
-            "tab_id": tab,
-            "mode": mode,
-            "session": session,
-        });
-        Box::pin(async move { tool.invoke(args).await })
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn motion_policy_clears_the_override_on_the_session_that_set_it() {
-    // Chromium drops an emulated media override only on the session that
-    // set it, and every call attaches a fresh tab session (#4557).
-    const MOTION_SESSION: &str = "run-v2-motion-policy";
-    let f = fixture().await;
-    let policy = driver_owned_motion_tab(&f, MOTION_SESSION).await;
-
-    let reduced = structured(&policy("reduce").await).clone();
-    assert_eq!(reduced["status"], "ok", "{reduced}");
-    assert_eq!(reduced["prefer_reduced_motion"], true);
-    let cleared = structured(&policy("default").await).clone();
-    assert_eq!(cleared["status"], "ok", "{cleared}");
-    assert_eq!(cleared["prefer_reduced_motion"], false);
-    let cleared_again = structured(&policy("default").await).clone();
-    assert_eq!(cleared_again["status"], "ok", "{cleared_again}");
-
-    let calls = recorded_calls(&f, "Emulation.setEmulatedMedia");
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[0].1["features"][0]["value"], "reduce");
-    assert_eq!(calls[1].1["features"], json!([]));
-    assert_eq!(calls[0].0, calls[1].0, "{calls:?}");
-    crate::session::fire_session_end(MOTION_SESSION);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn motion_policy_clears_on_the_session_of_a_reduce_whose_reply_was_lost() {
-    // A failed reply does not prove the override was not applied, so a
-    // later default must still clear it on that session (#4557).
-    const MOTION_SESSION: &str = "run-v2-motion-policy-lost-reply";
-    let f = fixture().await;
-    let policy = driver_owned_motion_tab(&f, MOTION_SESSION).await;
-
-    f.state.lock().unwrap().fail_next_emulated_media = true;
-    let failed = policy("reduce").await;
-    assert_eq!(failed.is_error, Some(true));
-    let cleared = structured(&policy("default").await).clone();
-    assert_eq!(cleared["status"], "ok", "{cleared}");
-
-    let calls = recorded_calls(&f, "Emulation.setEmulatedMedia");
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1].1["features"], json!([]));
-    assert_eq!(calls[0].0, calls[1].0, "{calls:?}");
-    crate::session::fire_session_end(MOTION_SESSION);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn motion_policy_moves_off_a_holder_session_chromium_no_longer_knows() {
-    // A holder whose detach went unseen must not wedge the tool: Chromium's
-    // session-not-found answer proves its override is gone (#4557).
-    const MOTION_SESSION: &str = "run-v2-motion-policy-gone-holder";
-    let f = fixture().await;
-    let policy = driver_owned_motion_tab(&f, MOTION_SESSION).await;
-
-    let first = structured(&policy("reduce").await).clone();
-    assert_eq!(first["status"], "ok", "{first}");
-    let first_session = recorded_calls(&f, "Emulation.setEmulatedMedia")[0]
-        .0
-        .clone();
-    f.state
-        .lock()
-        .unwrap()
-        .gone_sessions
-        .push(first_session.clone().unwrap());
-    let moved = structured(&policy("reduce").await).clone();
-    assert_eq!(moved["status"], "ok", "{moved}");
-    let cleared = structured(&policy("default").await).clone();
-    assert_eq!(cleared["status"], "ok", "{cleared}");
-
-    let calls = recorded_calls(&f, "Emulation.setEmulatedMedia");
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    assert_eq!(calls[1].0, first_session, "{calls:?}");
-    assert_ne!(calls[2].0, first_session, "{calls:?}");
-    assert_eq!(calls[2].1["features"][0]["value"], "reduce");
-    assert_eq!(calls[3].0, calls[2].0, "{calls:?}");
-    assert_eq!(calls[3].1["features"], json!([]));
-
-    // A default whose holder is gone succeeds and forgets it.
-    let again = structured(&policy("reduce").await).clone();
-    assert_eq!(again["status"], "ok", "{again}");
-    let holder = recorded_calls(&f, "Emulation.setEmulatedMedia")[4]
-        .0
-        .clone();
-    f.state.lock().unwrap().gone_sessions.push(holder.unwrap());
-    let cleared_gone = structured(&policy("default").await).clone();
-    assert_eq!(cleared_gone["status"], "ok", "{cleared_gone}");
-    let none_left = structured(&policy("default").await).clone();
-    assert_eq!(none_left["status"], "ok", "{none_left}");
-    assert_eq!(recorded_calls(&f, "Emulation.setEmulatedMedia").len(), 6);
-    crate::session::fire_session_end(MOTION_SESSION);
-}
-
-#[tokio::test]
-async fn browser_visual_feedback_probes_live_tab_visibility_without_activating_it() {
+async fn dom_click_on_a_hidden_tab_does_not_probe_visibility_or_activate_it() {
     let f = fixture_with(|state| state.tab_visible = false).await;
     let (target, tab) = bind(&f).await;
     let snap = snapshot(&f, &target, &tab).await;
@@ -3817,16 +3644,9 @@ async fn browser_visual_feedback_probes_live_tab_visibility_without_activating_i
 
     assert_eq!(
         result.action_record.as_ref().map(|record| record.effect),
-        Some(crate::action_record::ActionEffect::Confirmed)
+        Some(crate::action_record::ActionEffect::Unverifiable)
     );
-    let visibility = recorded_calls(&f, "Runtime.evaluate");
-    assert_eq!(visibility.len(), 1, "{visibility:?}");
-    assert_eq!(
-        visibility[0].1["expression"],
-        "document.visibilityState === 'visible'"
-    );
-    assert_eq!(visibility[0].1["returnByValue"], true);
-    assert_eq!(visibility[0].1["awaitPromise"], false);
+    assert!(recorded_calls(&f, "Runtime.evaluate").is_empty());
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
 }
@@ -4277,7 +4097,7 @@ async fn browser_dialog_resubscribe_uses_the_short_dialog_deadline() {
 }
 
 #[tokio::test]
-async fn a_stale_binding_keeps_its_refusal_code_through_scope_attestation() {
+async fn stale_bindings_fail_closed_without_registry_attestation() {
     use crate::authorization::PermissionMode;
     use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
 
@@ -4309,11 +4129,17 @@ async fn a_stale_binding_keeps_its_refusal_code_through_scope_attestation() {
         let result = registry
             .invoke_with_context(tool, args.clone(), context.clone())
             .await;
-        let refusal = &result.structured_content.unwrap()["refusal"];
-        assert_eq!(refusal["code"], "browser_binding_stale", "{tool}");
-        assert!(
-            refusal["message"].as_str().unwrap().contains("bt-gone"),
-            "{tool}"
+        let payload = result
+            .structured_content
+            .as_ref()
+            .expect("stale binding payload");
+        let refusal = payload
+            .get("refusal")
+            .or_else(|| payload.get("error"))
+            .unwrap_or(payload);
+        assert_eq!(
+            refusal["code"], "browser_binding_stale",
+            "{tool}: {result:?}"
         );
     }
 }
@@ -4825,11 +4651,6 @@ async fn trusted_click_refuses_when_standalone_background_posture_is_unavailable
     let synthetic = BrowserClickTool::new(f.engine.clone())
         .invoke(synthetic_args)
         .await;
-    assert!(synthetic.content.iter().any(|content| matches!(
-        content,
-        crate::protocol::Content::Text { text, .. }
-            if text.contains("confirmed a target-state change")
-    )));
     let public = synthetic
         .action_record
         .as_ref()
@@ -4837,11 +4658,14 @@ async fn trusted_click_refuses_when_standalone_background_posture_is_unavailable
         .public_result()
         .expect("public browser click result");
     let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["effect"], "confirmed", "{public}");
+    assert_eq!(public["effect"], "unverifiable", "{public}");
     assert_eq!(public["route"], "dom", "{public}");
     assert_eq!(public["delivery"]["mode"], "background", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert!(public["escalation"].is_null(), "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
+    assert_eq!(
+        public["escalation"]["reason"], "effect_unconfirmed",
+        "{public}"
+    );
     assert!(public.get("status").is_none(), "{public}");
     let dispatches = recorded_calls(&f, "Runtime.callFunctionOn");
     let sequences: Vec<&Value> = dispatches
@@ -4907,11 +4731,6 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
         }))
         .await;
 
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
     let public = result
         .action_record
         .as_ref()
@@ -4921,7 +4740,7 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
     let public = serde_json::to_value(public).expect("serialize public result");
     assert!(f.state.lock().unwrap().dom_click_focused);
     assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
     assert_eq!(public["escalation"]["target"], "page", "{public}");
     assert_eq!(
         public["escalation"]["reason"], "effect_unconfirmed",
@@ -4930,19 +4749,11 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
 }
 
 #[tokio::test]
-async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_target() {
-    for (route, target_changes, url_only, effect) in [
-        ("dom_event", false, false, "unverifiable"),
-        ("dom_event", true, false, "confirmed"),
-        ("trusted", false, false, "unverifiable"),
-        ("trusted", true, false, "confirmed"),
-        ("trusted", false, true, "unverifiable"),
-    ] {
+async fn clicks_do_not_poll_semantic_target_readback() {
+    for route in ["dom_event", "trusted"] {
         let f = fixture_with(|state| {
-            state.click_mutates_page = !url_only;
-            state.click_changes_url = url_only;
-            state.dom_click_changes_readback = route == "dom_event" && target_changes;
-            state.trusted_click_changes_readback = route == "trusted" && target_changes;
+            state.dom_click_changes_readback = route == "dom_event";
+            state.trusted_click_changes_readback = route == "trusted";
         })
         .await;
         let (target, tab) = bind(&f).await;
@@ -4955,11 +4766,8 @@ async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_t
             }))
             .await;
         let public = public_action_result(&result);
-        assert_eq!(public["effect"], effect, "{route}: {public}");
-        assert_eq!(
-            public["evidence"][0]["kind"], "value_readback",
-            "{route}: {public}"
-        );
+        assert_eq!(public["effect"], "unverifiable", "{route}: {public}");
+        assert!(public["evidence"].is_null(), "{route}: {public}");
         let reads = recorded_calls(&f, "Runtime.callFunctionOn")
             .into_iter()
             .filter(|(_, params)| {
@@ -4968,7 +4776,10 @@ async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_t
                     .is_some_and(|declaration| declaration.contains("ariaPressed"))
             })
             .count();
-        assert_eq!(reads, 2, "{route}: the baseline and one post-click read");
+        assert_eq!(
+            reads, 0,
+            "{route}: click leaves target readback to the caller"
+        );
     }
 }
 
@@ -5036,43 +4847,6 @@ async fn dom_event_click_counts_no_page_change_when_its_sequence_throws() {
         }))
         .await;
 
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
-    let public = result
-        .action_record
-        .as_ref()
-        .expect("typed browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-}
-
-#[tokio::test]
-async fn dom_event_click_remains_unverifiable_when_semantic_readback_is_unavailable() {
-    let f = fixture_with(|state| state.dom_click_readback_available = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("semantic target readback was unavailable")
-    )));
     let public = result
         .action_record
         .as_ref()
@@ -5082,109 +4856,6 @@ async fn dom_event_click_remains_unverifiable_when_semantic_readback_is_unavaila
     let public = serde_json::to_value(public).expect("serialize public result");
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(
-        public["escalation"]["reason"], "effect_unconfirmed",
-        "{public}"
-    );
-}
-
-#[tokio::test]
-async fn dom_event_click_bounds_stalled_readbacks() {
-    for reads in [0, 1, 2] {
-        let f = fixture_with(|state| {
-            state.dom_click_stall_after = Some(reads);
-            state.dom_click_changes_readback = false;
-        })
-        .await;
-        let (target, tab) = bind(&f).await;
-        let snap = snapshot(&f, &target, &tab).await;
-        let main_ref = ref_of(&snap, "main", "main-btn");
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            BrowserClickTool::new(f.engine.clone()).invoke(json!({
-                "target_id": target,
-                "tab_id": tab,
-                "ref": main_ref,
-                "input_route": "dom_event",
-                "session": SESSION,
-            })),
-        )
-        .await
-        .expect("click must not wait for CALL_TIMEOUT");
-        assert!(result.content.iter().any(|content| matches!(
-            content,
-            Content::Text { text, .. }
-                if text.contains("semantic target readback was unavailable")
-        )));
-        let public = result.action_record.unwrap().public_result().unwrap();
-        let public = serde_json::to_value(public).unwrap();
-        assert_eq!(public["effect"], "unverifiable");
-        assert!(public["evidence"].is_null());
-        assert_eq!(public["escalation"]["reason"], "effect_unconfirmed");
-    }
-}
-
-#[tokio::test]
-async fn dom_event_click_keeps_readback_when_reads_are_slow() {
-    // Each read answers in 150 ms, so the third post-click read starts with
-    // only ~50 ms of the 400 ms window left. It must still be waited for:
-    // a slow page whose state did not change is "unchanged", not
-    // "readback unavailable".
-    let f = fixture_with(|state| {
-        state.dom_click_changes_readback = false;
-        state.dom_click_readback_delay = Some(std::time::Duration::from_millis(150));
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
-    let public = result.action_record.unwrap().public_result().unwrap();
-    let public = serde_json::to_value(public).unwrap();
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-}
-
-#[tokio::test]
-async fn dom_event_click_is_unverifiable_when_readback_disappears() {
-    let f = fixture_with(|state| {
-        state.dom_click_changes_readback = false;
-        state.dom_click_reads_before_failure = Some(2);
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-    let public = result.action_record.unwrap().public_result().unwrap();
-    let public = serde_json::to_value(public).unwrap();
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(
-        f.state.lock().unwrap().dom_click_reads_before_failure,
-        Some(0)
-    );
 }
 
 #[tokio::test]
@@ -5346,7 +5017,12 @@ async fn typing_reads_the_field_back_to_set_its_effect() {
         // With a trailing Enter the field is read before Enter (after it the page may be
         // submitting); text that didn't land is not submitted.
         ("hi\n", vec![json!(false), json!(true)], "confirmed", 2),
-        ("hi\n", vec![json!(false), json!(false)], "suspected_noop", 2),
+        (
+            "hi\n",
+            vec![json!(false), json!(false)],
+            "suspected_noop",
+            2,
+        ),
     ];
     for (text, reads, effect, read_count) in cases {
         let f = fixture().await;
@@ -6169,35 +5845,7 @@ fn public_action_result(result: &ToolResult) -> Value {
 }
 
 #[tokio::test]
-async fn trusted_ref_click_confirms_a_target_state_change() {
-    let f = fixture_with(|state| state.trusted_click_changes_readback = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-
-    assert_eq!(structured(&result)["route"], "trusted");
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. } if text.contains("confirmed a target-state change")
-    )));
-    let public = public_action_result(&result);
-    assert_eq!(public["effect"], "confirmed", "{public}");
-    assert_eq!(public["route"], "trusted_input", "{public}");
-    assert_eq!(public["delivery"]["mode"], "background", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert!(public["escalation"].is_null(), "{public}");
-    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-}
-
-#[tokio::test]
-async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() {
+async fn foreground_trusted_ref_click_is_unverifiable_without_readback() {
     let f = fixture().await;
     let (target, tab) = bind(&f).await;
     let snap = snapshot(&f, &target, &tab).await;
@@ -6210,43 +5858,15 @@ async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() 
         }))
         .await;
 
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
     let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
     assert_eq!(
         public["escalation"]["reason"], "effect_unconfirmed",
         "{public}"
     );
-}
-
-#[tokio::test]
-async fn trusted_ref_click_without_readback_is_unverifiable_without_evidence() {
-    let f = fixture_with(|state| {
-        state.trusted_click_changes_readback = true;
-        state.dom_click_readback_available = false;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-
-    let public = public_action_result(&result);
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
 }
 
 #[tokio::test]

@@ -28,14 +28,6 @@ pub struct Deprecation {
 
 pub const DEPRECATED_TOOLS: &[Deprecation] = &[
     Deprecation {
-        tool: "replay_trajectory",
-        replacement: "call the recorded steps yourself with run_steps (replay clicks blindly from old coordinates; keep start_recording for recording)",
-    },
-    Deprecation {
-        tool: "install_ffmpeg",
-        replacement: "install ffmpeg with your package manager (brew install ffmpeg, winget install Gyan.FFmpeg, or apt/dnf/pacman install ffmpeg)",
-    },
-    Deprecation {
         tool: "get_accessibility_tree",
         replacement: "list_windows and list_apps for what is open, and get_window_state for one window's accessibility tree",
     },
@@ -91,8 +83,6 @@ mod tests {
 
     #[test]
     fn lookup_finds_only_deprecated_tools() {
-        assert!(lookup("replay_trajectory").is_some());
-        assert!(lookup("install_ffmpeg").is_some());
         assert!(lookup("get_accessibility_tree").is_some());
         assert!(lookup("click").is_none());
         assert!(lookup("page").is_none());

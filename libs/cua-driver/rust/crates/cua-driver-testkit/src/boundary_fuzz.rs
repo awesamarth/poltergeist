@@ -61,11 +61,7 @@ pub const TARGETS: &[Target] = &[
 /// Reserved arguments the MCP ingress itself is allowed to stamp onto a call.
 /// Anything else with a leading underscore reaching a provider was forged by
 /// the caller and survived sanitisation.
-const TRANSPORT_STAMPED_RESERVED: &[&str] = &[
-    "_session_id",
-    "_transport_session_id",
-    cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG,
-];
+const TRANSPORT_STAMPED_RESERVED: &[&str] = &["_session_id", "_transport_session_id"];
 
 const TRANSPORT_SESSION: &str = "fuzz-transport";
 

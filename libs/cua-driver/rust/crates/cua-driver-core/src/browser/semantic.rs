@@ -907,11 +907,10 @@ fn action_kinds(
                 .get("type")
                 .is_some_and(|value| value.eq_ignore_ascii_case("file"))
         });
-    if file_input {
-        actions.push(BrowserActionKind::Upload);
-    } else if matches!(role, "textbox" | "searchbox")
-        || matches!(tag, "input" | "textarea")
-        || editable
+    if !file_input
+        && (matches!(role, "textbox" | "searchbox")
+            || matches!(tag, "input" | "textarea")
+            || editable)
     {
         actions.push(BrowserActionKind::Type);
     }
@@ -1278,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn file_inputs_expose_upload_instead_of_text_typing() {
+    fn file_inputs_do_not_advertise_text_typing() {
         let dom = DomMeta {
             tag: "input".into(),
             attrs: HashMap::from([("type".into(), "file".into())]),
@@ -1288,10 +1287,7 @@ mod tests {
             parent_backend_node_id: None,
             frame_id: None,
         };
-        assert_eq!(
-            action_kinds("textbox", Some(&dom), &BTreeMap::new(), None),
-            vec![BrowserActionKind::Upload]
-        );
+        assert!(action_kinds("textbox", Some(&dom), &BTreeMap::new(), None).is_empty());
     }
     use crate::browser::store::{FrameIdentity, FrameKind, FrameRef};
 

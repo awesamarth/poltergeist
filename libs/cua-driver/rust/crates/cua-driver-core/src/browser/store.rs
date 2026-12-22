@@ -38,7 +38,6 @@ use super::types::{
 pub enum BrowserActionKind {
     Click,
     Type,
-    Upload,
     Pointer,
     Scroll,
 }
@@ -48,7 +47,6 @@ impl BrowserActionKind {
         match self {
             Self::Click => "click",
             Self::Type => "type",
-            Self::Upload => "upload",
             Self::Pointer => "pointer",
             Self::Scroll => "scroll",
         }

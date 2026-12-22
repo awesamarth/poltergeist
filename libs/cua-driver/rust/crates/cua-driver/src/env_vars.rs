@@ -71,18 +71,6 @@ mod overrides {
             }
             self
         }
-
-        /// Give a child process this thread's view of the environment.
-        pub(crate) fn apply(command: &mut std::process::Command) {
-            OVERRIDES.with(|map| {
-                for (name, value) in map.borrow().iter() {
-                    match value {
-                        Some(value) => command.env(name, value),
-                        None => command.env_remove(name),
-                    };
-                }
-            });
-        }
     }
 
     impl Drop for Overrides {

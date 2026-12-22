@@ -513,7 +513,7 @@ fn require_physical_pixel_executor() -> Result<(), AbiFailure> {
     Ok(())
 }
 
-// Shutdown must still revoke sessions and finalize recordings after a DPI
+// Shutdown must still revoke sessions after a DPI
 // failure. It neither admits GUI work nor reports physical-pixel results.
 fn abi_executor_for_cleanup() -> Result<&'static AbiExecutor, AbiFailure> {
     static EXECUTOR: OnceLock<Result<AbiExecutor, String>> = OnceLock::new();
@@ -1475,15 +1475,6 @@ impl NativeAbiDriver {
 
     pub(crate) fn runtime_scope_key(&self) -> &str {
         &self.runtime_scope_key
-    }
-
-    pub(crate) fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        unsafe {
-            self.raw_handle()
-                .cast::<CuaDriverHandle>()
-                .as_ref()
-                .and_then(|handle| handle.runtime.history())
-        }
     }
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {

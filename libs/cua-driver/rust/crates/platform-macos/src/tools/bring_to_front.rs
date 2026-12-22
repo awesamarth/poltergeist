@@ -836,6 +836,7 @@ mod tests {
     /// send every other test's input-source call to a main queue the test
     /// harness never drains.
     #[test]
+    #[ignore = "activates a live AppKit process and requires WindowServer"]
     fn own_process_activation_does_not_block_the_async_worker() {
         if !crate::session::has_graphic_access() {
             eprintln!("skipped: no window server session");

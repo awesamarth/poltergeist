@@ -35,74 +35,6 @@ use tracing::{debug, error, warn};
 
 use crate::serve::{send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin};
 
-/// Run stdio MCP directly over an SDK-owned runtime.
-///
-/// Windows and Linux use this when no explicit service endpoint was selected.
-/// The runtime lives exactly as long as stdin: EOF ends every observed public
-/// session, drains admitted work through `shutdown`, and releases process
-/// ownership before returning.
-pub async fn run_direct(
-    driver: Arc<cua_driver_sdk::CuaDriver>,
-    text_only: bool,
-) -> anyhow::Result<()> {
-    let direct = DirectTransport::open(driver).await?;
-    let sdk = direct.sdk.clone();
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut writer = tokio::io::BufWriter::new(stdout);
-    let mut line = String::new();
-    let mut session_observed = false;
-    let mut protocol_session = ProtocolSession::default();
-
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Request>(trimmed) {
-            Err(error) => {
-                error!("JSON parse error: {error}");
-                Response::parse_error()
-            }
-            Ok(request) if request.is_notification() => continue,
-            Ok(request) => {
-                if let Err(response) = protocol_session.validate(&request) {
-                    writer
-                        .write_all(serde_json::to_string(&response)?.as_bytes())
-                        .await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
-                    continue;
-                }
-                let initialize_metadata = (!session_observed)
-                    .then(|| request.initialize_metadata())
-                    .flatten();
-                let response = direct.call(request, text_only).await;
-                if let Some(metadata) = initialize_metadata {
-                    observe_proxy_session_started(metadata);
-                    session_observed = true;
-                }
-                response
-            }
-        };
-        let serialized = serde_json::to_string(&response).unwrap_or_else(|error| {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {error}"}}}}"#
-            )
-        });
-        writer.write_all(serialized.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
-    }
-
-    sdk.shutdown().await.map_err(anyhow::Error::msg)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Registry {
     Mcp { text_only: bool },
@@ -312,10 +244,8 @@ pub async fn run_proxy(
         || async {
             let path = socket_path.clone();
             let grants = grants.to_vec();
-            tokio::task::spawn_blocking(move || {
-                crate::cli::ensure_mcp_daemon(&path, &grants)
-            })
-            .await??;
+            tokio::task::spawn_blocking(move || crate::cli::ensure_mcp_daemon(&path, &grants))
+                .await??;
             check_compatibility(&socket_path).await?;
             DaemonSession::open(&socket_path).await
         },
@@ -391,7 +321,7 @@ async fn supervise_control_connection<T>(
 ///
 /// A clean reader EOF must return `Ok(())` promptly. The caller then drops the
 /// persistent control connection, allowing the daemon to reap the MCP session
-/// and its recording, preview, and overlay state (issue #2002).
+/// and its overlay state (issue #2002).
 async fn run_proxy_io<R, W, F>(
     reader: R,
     mut writer: W,

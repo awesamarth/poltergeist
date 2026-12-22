@@ -4,7 +4,7 @@
 //! Session lifecycle and per-session capture-scope tools.
 //!
 //! A session is lifecycle identity for an agent run (see [`crate::session`]).
-//! It owns the agent cursor, per-run configuration, recording, cleanup, and
+//! It owns the agent cursor, per-run configuration, cleanup, and
 //! telemetry. A trusted transport lease receives one implicit session when a
 //! session-requiring call omits a public label; explicit labels remain an
 //! optional coordination mechanism inside the same trusted namespace.
@@ -79,7 +79,6 @@ fn lifecycle_idle_ttl_of(args: &Value) -> Option<std::time::Duration> {
 
 fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> SessionOutput {
     let cursor_visible = crate::session::cursor_visible(&snapshot.runtime_id);
-    let recording_active = crate::session::recording_active(&snapshot.runtime_id);
     SessionOutput {
         session: snapshot.public_label,
         implicit: snapshot.implicit,
@@ -104,7 +103,7 @@ fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> Sessi
             crate::session::SessionTransport::McpHttp => SessionTransportOutput::McpHttp,
         },
         cursor_visible,
-        recording_active,
+        recording_active: false,
         idle_seconds: snapshot.idle.as_secs(),
         expires_in_seconds: snapshot.expires_in.as_secs(),
     }

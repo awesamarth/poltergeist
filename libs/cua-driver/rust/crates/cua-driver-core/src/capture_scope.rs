@@ -152,8 +152,7 @@ fn tool_scope(tool_name: &str, args: &Value) -> ToolScope {
             | "zoom"
             | "page"
     ) || tool_name == "get_browser_state"
-        || (tool_name.starts_with("browser_")
-            && !matches!(tool_name, "browser_prepare" | "browser_download"))
+        || (tool_name.starts_with("browser_") && tool_name != "browser_prepare")
     {
         return ToolScope::Window;
     }

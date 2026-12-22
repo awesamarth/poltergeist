@@ -42,7 +42,6 @@ pub(crate) mod action_outcome;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;
-pub mod download;
 pub mod engine;
 mod grant;
 mod input;
@@ -50,7 +49,6 @@ mod keyed_gates;
 pub mod managed_policy;
 #[cfg(test)]
 pub(crate) mod mock_cdp;
-mod motion_policy;
 mod mutation;
 pub mod platform;
 pub mod pointer;

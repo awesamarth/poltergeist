@@ -31,7 +31,6 @@ pub enum Command {
     },
     Stop { socket: Option<String>, expected_pid: Option<u32> },
     Status { socket: Option<String>, pid_file: Option<String> },
-    Sessions { json: bool, socket: Option<String> },
     Permissions { subcommand: String, json: bool },
 }
 
@@ -58,7 +57,6 @@ const USAGE: &str = "Usage: poltergeist-driver <command> [options]
   serve [--grant existing-profile] [--socket PATH]   run the daemon (jevdrive starts it for you)
   stop | status [--socket PATH]                      stop it, or see whether it is running
   permissions status|grant [--json]                  see or give the macOS permissions it needs
-  sessions [--json]                                  live sessions of the daemon
   list-tools                                         the tools it offers
   describe <tool>                                    one tool's description and arguments
   call <tool> '<json>' [--text]                      one tool call
@@ -139,7 +137,6 @@ pub fn parse_command() -> Command {
         },
         Some("stop") => Command::Stop { socket, expected_pid },
         Some("status") => Command::Status { socket, pid_file: flag_value(&args, "--pid-file") },
-        Some("sessions") => Command::Sessions { json: has("--json"), socket },
         Some("permissions") => Command::Permissions { subcommand: pos.next().unwrap_or("status").to_owned(), json: has("--json") },
         Some("call") => {
             let tool = pos.next().unwrap_or("").to_owned();
@@ -1850,25 +1847,6 @@ fn run_permissions_grant() {
         eprintln!("`cua-driver permissions grant` is macOS-only.");
         process::exit(1);
     }
-}
-
-/// Print a tool-level error (`isError` result) to stderr and exit 1, so a
-/// rejected `config set` never reports success.
-fn exit_on_tool_error(result: &serde_json::Value) {
-    if result.get("isError").and_then(serde_json::Value::as_bool) != Some(true) {
-        return;
-    }
-    let message = result
-        .get("content")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .find_map(|item| item.get("text").and_then(serde_json::Value::as_str))
-        })
-        .unwrap_or("set_config failed");
-    eprintln!("{message}");
-    process::exit(1);
 }
 
 /// Read JSON from stdin when stdin is a pipe (non-interactive). Returns `None`

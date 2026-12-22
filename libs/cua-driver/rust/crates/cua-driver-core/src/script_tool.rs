@@ -38,8 +38,7 @@ use crate::{
         BATCHABLE_TOOLS,
     },
     protocol::{Content, ToolResult},
-    recording_tools::ReplayRegistrySlot,
-    tool::{Tool, ToolDef, ToolRegistry, DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY},
+    tool::{Tool, ToolDef, ToolRegistry, ToolRegistrySlot, DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY},
 };
 
 mod engine;
@@ -129,11 +128,11 @@ fn disabled_from(
 }
 
 pub struct RunScriptTool {
-    registry: ReplayRegistrySlot,
+    registry: ToolRegistrySlot,
 }
 
 impl RunScriptTool {
-    pub fn new(registry: ReplayRegistrySlot) -> Self {
+    pub fn new(registry: ToolRegistrySlot) -> Self {
         Self { registry }
     }
 }

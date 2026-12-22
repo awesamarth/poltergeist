@@ -38,7 +38,6 @@ impl Tool for UnsupportedTool {
 /// names the platform in each tool's refusal.
 pub fn registry(platform: Platform, label: &'static str) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    registry.register_recording_tools();
     registry.register_session_tools();
     for contract in cua_driver_contract::manifest().tools {
         if !contract.platforms.contains(&platform) || registry.get_def(&contract.name).is_some() {

@@ -11,7 +11,6 @@ use crate::{DriverActivityEvent, DriverActivityKind, DriverActivityObserver};
 use cua_driver_core::{
     authorization::PermissionMode,
     protocol::ToolResult as CoreToolResult,
-    recording::StopBy,
     session_authorization::{
         AuthenticatedActionConnection, DelegatedSessionRequest, EffectiveAuthorizationContext,
         SessionAuthorizationError, SessionAuthorizationRegistry, SessionModeCeiling,
@@ -23,11 +22,10 @@ use cua_driver_core::{
 use cursor_overlay::CursorConfig;
 use serde_json::Value;
 use std::sync::{
-    atomic::{AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc, Mutex,
 };
 
-const RECORDING_IDLE_TTL_SECS_DEFAULT: u64 = 300;
 const SESSION_IDLE_TTL_SECS_DEFAULT: u64 = 300;
 #[cfg(test)]
 // A tokio mutex: the async tests hold it across awaits to serialize runtime
@@ -192,7 +190,6 @@ pub(crate) struct DriverRuntime {
     authorization_registry: Arc<SessionAuthorizationRegistry>,
     compatibility_context: Arc<EffectiveAuthorizationContext>,
     admission: AtomicU8,
-    last_activity: AtomicU64,
     /// Calls hold a read guard; shutdown takes the write guard after closing
     /// admission. Therefore shutdown is idempotent and does not return while a
     /// previously admitted operation is still executing.
@@ -237,7 +234,6 @@ impl DriverRuntime {
             authorization_registry,
             compatibility_context,
             admission: AtomicU8::new(Admission::Open as u8),
-            last_activity: AtomicU64::new(now_unix_secs()),
             lifecycle: tokio::sync::RwLock::new(()),
             lifecycle_maintenance: Mutex::new(None),
             activity_observer: options.activity_observer.clone(),
@@ -300,8 +296,6 @@ impl DriverRuntime {
         cua_driver_core::snapshot_store::retire_runtime_scope(
             &self.compatibility_context.runtime_scope_key(),
         );
-        let recording = self.registry.recording.clone();
-        let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
     }
 
     fn stop_lifecycle_maintenance(&self) {
@@ -319,10 +313,6 @@ impl DriverRuntime {
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {
         self.is_running() && self.registry.is_known_tool(name)
-    }
-
-    pub(crate) fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        self.is_running().then(|| self.registry.history()).flatten()
     }
 
     pub(crate) async fn invoke(&self, name: &str, args: Value) -> Option<CoreToolResult> {
@@ -374,18 +364,10 @@ impl DriverRuntime {
         if !self.is_running() {
             return None;
         }
-        self.last_activity.store(now_unix_secs(), Ordering::Relaxed);
         let _operation = self.lifecycle.read().await;
         if !self.is_running() {
             return None;
         }
-        let ending_session = (name == "end_session")
-            .then(|| {
-                args.get("session")
-                    .and_then(Value::as_str)
-                    .map(|session| context.runtime_session_key(session))
-            })
-            .flatten();
         let public_session = args
             .get("session")
             .and_then(Value::as_str)
@@ -454,13 +436,6 @@ impl DriverRuntime {
                 ));
             }
         }
-        if let Some(session) = ending_session {
-            // `end_session` is a lifecycle boundary: do not report completion
-            // until any recording owned by the session has finalized.
-            let recording = self.registry.recording.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || recording.stop(StopBy::Owner(&session))).await;
-        }
         Some(result)
     }
 
@@ -519,10 +494,8 @@ fn activity_lifecycle_event(
 
 impl Drop for DriverRuntime {
     fn drop(&mut self) {
-        let was_running = self
-            .admission
-            .swap(Admission::Closed as u8, Ordering::AcqRel)
-            != Admission::Closed as u8;
+        self.admission
+            .store(Admission::Closed as u8, Ordering::Release);
         self.stop_lifecycle_maintenance();
         self.authorization_registry.revoke_all();
         let runtime_scope = self.compatibility_context.runtime_scope_key();
@@ -531,13 +504,6 @@ impl Drop for DriverRuntime {
         cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
         cua_driver_core::session::forget_suspended_runtime_scope(&runtime_scope);
         cua_driver_core::snapshot_store::retire_runtime_scope(&runtime_scope);
-        // Explicit `shutdown()` drains work and finalizes recordings. Drop is
-        // runtime-scoped and non-blocking so a retained binding cannot affect
-        // another generation.
-        if was_running {
-            let recording = self.registry.recording.clone();
-            let _ = recording.stop(StopBy::Anyone);
-        }
     }
 }
 
@@ -563,20 +529,9 @@ fn configured_ttl(name: &str, fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMaintenance {
     let runtime = Arc::downgrade(runtime);
     let (shutdown, shutdown_rx) = std::sync::mpsc::channel();
-    let recording_ttl = configured_ttl(
-        "CUA_DRIVER_RS_RECORDING_IDLE_TTL_SECS",
-        RECORDING_IDLE_TTL_SECS_DEFAULT,
-    );
     let session_ttl = std::time::Duration::from_secs(configured_ttl(
         "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS",
         SESSION_IDLE_TTL_SECS_DEFAULT,
@@ -606,17 +561,6 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMainten
                 count = ended.len(),
                 "idle-TTL reclaimed runtime-owned sessions"
             );
-        }
-        let idle = now_unix_secs().saturating_sub(runtime.last_activity.load(Ordering::Relaxed));
-        if idle < recording_ttl {
-            continue;
-        }
-        if let Some(generation) = runtime.registry.recording.current_state().generation {
-            tracing::warn!("recording idle {idle}s ≥ {recording_ttl}s TTL; auto-stopping");
-            let _ = runtime
-                .registry
-                .recording
-                .stop(StopBy::Generation(generation));
         }
     });
     LifecycleMaintenance { shutdown, thread }
@@ -676,19 +620,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     if let Some(register_host_tools) = options.register_host_tools {
         register_host_tools(&mut registry);
     }
-    let recording = Arc::downgrade(&registry.recording);
-    let recording_session_end = cua_driver_core::session::register_scoped_fallible_session_end_hook(
-        "recording",
-        move |session| {
-            let Some(recording) = recording.upgrade() else {
-                return Ok(());
-            };
-            recording
-                .stop(StopBy::Owner(session))
-                .map_err(|error| error.to_string())
-        },
-    );
-    registry.retain_session_end_hook(recording_session_end);
     registry
 }
 
@@ -759,8 +690,6 @@ mod tests {
             "browser_click",
             "browser_type",
             "browser_dialog",
-            "browser_set_input_files",
-            "browser_download",
             "browser_pointer",
             "start_session",
             "get_session",
@@ -769,40 +698,6 @@ mod tests {
         ];
         let violations = registry.input_conformance_violations(&open);
         assert!(violations.is_empty(), "{violations:#?}");
-    }
-
-    #[test]
-    fn canonical_inventory_advertises_unavailable_perception_tool() {
-        let inventory = tool_inventory(RuntimeOptions::embedded(false));
-        let tools = inventory["tools"].as_array().unwrap();
-        assert_eq!(
-            tools
-                .iter()
-                .filter(|tool| tool["name"] == "parse_visual_regions")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn host_perception_registration_is_not_duplicated_in_inventory() {
-        fn register(registry: &mut ToolRegistry) {
-            registry.register_perception_tool(
-                cua_driver_core::perception_client::PerceptionClient::unavailable(),
-            );
-        }
-        let mut options = RuntimeOptions::embedded(false);
-        options.register_host_tools = Some(register);
-        let inventory = tool_inventory(options);
-        assert_eq!(
-            inventory["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|tool| tool["name"] == "parse_visual_regions")
-                .count(),
-            1
-        );
     }
 
     #[tokio::test]
@@ -845,54 +740,6 @@ mod tests {
         assert!(
             !evicted.contains(&internal),
             "continuous authorized traffic must refresh the private idle clock"
-        );
-
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn idle_eviction_finalizes_the_owning_runtime_recording() {
-        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
-        let runtime = DriverRuntime::create(standard_options()).unwrap();
-        let public = "runtime-recording-idle";
-        let internal = runtime.compatibility_context.runtime_session_key(public);
-        let prefix = format!(
-            "__cua_runtime_{}:",
-            runtime.compatibility_context.runtime_scope_key()
-        );
-        runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
-            .await
-            .unwrap();
-        let output = tempfile::tempdir().unwrap();
-        let started = runtime
-            .invoke(
-                "start_recording",
-                serde_json::json!({
-                    "session": public,
-                    "output_dir": output.path(),
-                    "record_video": false,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_ne!(started.is_error, Some(true));
-        assert!(runtime.registry.recording.current_state().enabled);
-
-        let evicted = cua_driver_core::session::evict_idle_with_prefix(Duration::ZERO, &prefix);
-        assert!(evicted.contains(&internal));
-        for _ in 0..100 {
-            if !runtime.registry.recording.current_state().enabled {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            !runtime.registry.recording.current_state().enabled,
-            "session-end hook must finalize recording after idle eviction"
         );
 
         runtime.shutdown().await;

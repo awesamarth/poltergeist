@@ -22,7 +22,6 @@
 //!   that is still running kills and waits for it, so no zombie remains.
 //!
 //! This is process ownership, not a security boundary. Sandboxed children
-//! (`perception_client::containment`) build their own spawn.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};

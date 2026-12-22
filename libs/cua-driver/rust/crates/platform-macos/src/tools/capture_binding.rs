@@ -273,24 +273,6 @@ mod tests {
         bytes.into_inner()
     }
 
-    fn admit_desktop(
-        bindings: &MacCaptureBindings,
-        capture_id: &str,
-        args: &serde_json::Value,
-        x: f64,
-        y: f64,
-        native: (u32, u32),
-    ) -> Result<(f64, f64), ToolResult> {
-        bindings.admit_with_live_dimensions(
-            capture_id,
-            args,
-            CaptureTarget::PrimaryDesktop,
-            NativeActionDimensions::new(native.0, native.1).unwrap(),
-            x,
-            y,
-        )
-    }
-
     fn admit_window(
         bindings: &MacCaptureBindings,
         capture_id: &str,
@@ -340,7 +322,7 @@ mod tests {
         let args = args("digest-session");
         let png = png(2, 2);
         let capture_id = bindings
-            .publish_desktop(&args, png.clone(), (2, 2), (2, 2))
+            .publish_window(&args, 1, 1, png.clone(), (2, 2), (2, 2))
             .unwrap();
         let binding = service.binding_from_args(&args).unwrap();
         let capture = service
@@ -356,7 +338,7 @@ mod tests {
         let bindings = MacCaptureBindings::new(service);
         let args = args("click-session");
         let capture_id = bindings
-            .publish_desktop(&args, png(4, 4), (4, 4), (2, 2))
+            .publish_window(&args, 1, 2, png(4, 4), (4, 4), (2, 2))
             .unwrap();
         let mut dispatched = false;
         let mismatch = admit_window(&bindings, &capture_id, &args, (1, 1), 1.0, 1.0, (2, 2));
@@ -369,18 +351,18 @@ mod tests {
             "capture_target_mismatch"
         );
 
-        let invalid = admit_desktop(&bindings, &capture_id, &args, 5.0, 1.0, (2, 2));
+        let invalid = admit_window(&bindings, &capture_id, &args, (1, 2), 5.0, 1.0, (2, 2));
         assert_eq!(
             invalid.unwrap_err().structured_content.unwrap()["code"],
             "capture_coordinate_invalid"
         );
 
         assert_eq!(
-            admit_desktop(&bindings, &capture_id, &args, 2.0, 2.0, (2, 2)).unwrap(),
+            admit_window(&bindings, &capture_id, &args, (1, 2), 2.0, 2.0, (2, 2)).unwrap(),
             (1.0, 1.0)
         );
         assert_eq!(
-            admit_desktop(&bindings, &capture_id, &args, 2.0, 2.0, (2, 2))
+            admit_window(&bindings, &capture_id, &args, (1, 2), 2.0, 2.0, (2, 2))
                 .unwrap_err()
                 .structured_content
                 .unwrap()["code"],
@@ -394,12 +376,13 @@ mod tests {
         let bindings = MacCaptureBindings::new(service);
         let owner = args("owner-session");
         let capture_id = bindings
-            .publish_desktop(&owner, png(2, 2), (2, 2), (2, 2))
+            .publish_window(&owner, 1, 1, png(2, 2), (2, 2), (2, 2))
             .unwrap();
-        let error = admit_desktop(
+        let error = admit_window(
             &bindings,
             &capture_id,
             &args("other-session"),
+            (1, 1),
             1.0,
             1.0,
             (2, 2),
@@ -419,10 +402,11 @@ mod tests {
         let bindings = MacCaptureBindings::new(service);
         let args = args("retired-session");
         let capture_id = bindings
-            .publish_desktop(&args, png(2, 2), (2, 2), (2, 2))
+            .publish_window(&args, 1, 1, png(2, 2), (2, 2), (2, 2))
             .unwrap();
         bindings.retire_session("retired-session");
-        let error = admit_desktop(&bindings, &capture_id, &args, 1.0, 1.0, (2, 2)).unwrap_err();
+        let error =
+            admit_window(&bindings, &capture_id, &args, (1, 1), 1.0, 1.0, (2, 2)).unwrap_err();
         let structured = error.structured_content.unwrap();
         assert_eq!(structured["code"], "capture_not_found");
         assert_eq!(

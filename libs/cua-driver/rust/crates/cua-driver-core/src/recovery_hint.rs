@@ -1081,7 +1081,6 @@ const ACTION_TOOLS: &[&str] = &[
     "browser_pointer",
     "browser_type",
     "browser_select",
-    "browser_set_input_files",
 ];
 
 /// The hint for an action that ran but was not confirmed. `effect` is

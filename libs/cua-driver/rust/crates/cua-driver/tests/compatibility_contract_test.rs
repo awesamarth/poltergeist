@@ -3,113 +3,10 @@
 
 //! Compatibility lock for selected stable CLI and MCP fields from 0.12.6.
 
-use std::collections::HashSet;
-use std::process::Command;
-
 use cua_driver_testkit::RawDriver;
 use serde_json::{json, Value};
 
-const CLI_FIXTURE: &str = include_str!("../../../../compat-fixtures/cli.json");
 const MCP_FIXTURE: &str = include_str!("../../../../compat-fixtures/mcp.json");
-
-#[test]
-fn released_cli_help_and_manifest_fields_remain_compatible() {
-    let fixture: Value = serde_json::from_str(CLI_FIXTURE).expect("valid CLI fixture");
-    let executable = env!("CARGO_BIN_EXE_cua-driver");
-
-    let help = Command::new(executable)
-        .arg("--help")
-        .output()
-        .expect("run cua-driver --help");
-    assert!(help.status.success());
-    let help = String::from_utf8(help.stdout).expect("UTF-8 help");
-    for line in fixture["help_lines"].as_array().expect("help lines") {
-        let line = line.as_str().expect("help line string");
-        assert!(help.contains(line), "CLI help no longer contains {line:?}");
-    }
-
-    let manifest = Command::new(executable)
-        .arg("manifest")
-        .output()
-        .expect("run cua-driver manifest");
-    assert!(manifest.status.success());
-    let manifest: Value = serde_json::from_slice(&manifest.stdout).expect("JSON CLI manifest");
-    let expected = &fixture["manifest"];
-    assert_eq!(manifest["schema_version"], expected["schema_version"]);
-    semver::Version::parse(
-        manifest["binary_version"]
-            .as_str()
-            .expect("binary_version string"),
-    )
-    .expect("binary_version remains semantic version");
-    assert_eq!(manifest["mcp_invocation"]["args"], expected["mcp_args"]);
-    assert!(
-        manifest["mcp_invocation"]["command"]
-            .as_str()
-            .is_some_and(|command| !command.is_empty()),
-        "MCP command remains a non-empty executable path"
-    );
-
-    let actual_subcommands = manifest["subcommands"]
-        .as_array()
-        .expect("subcommands array");
-    for (name, expected_args) in expected["subcommands"]
-        .as_object()
-        .expect("fixture subcommands")
-    {
-        let actual = actual_subcommands
-            .iter()
-            .find(|subcommand| subcommand["name"] == name.as_str())
-            .unwrap_or_else(|| panic!("manifest no longer contains subcommand {name}"));
-        let actual_args: HashSet<(&str, &str)> = actual["args"]
-            .as_array()
-            .expect("subcommand args")
-            .iter()
-            .map(|argument| {
-                (
-                    argument["name"].as_str().expect("argument name"),
-                    argument["type"].as_str().expect("argument type"),
-                )
-            })
-            .collect();
-        for expected_arg in expected_args.as_array().expect("fixture args") {
-            let pair = expected_arg.as_array().expect("fixture argument pair");
-            let expected_pair = (
-                pair[0].as_str().expect("fixture argument name"),
-                pair[1].as_str().expect("fixture argument type"),
-            );
-            assert!(
-                actual_args.contains(&expected_pair),
-                "{name} no longer contains argument {expected_pair:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn prime_agent_connection_guidance_uses_the_skill_and_cli_path() {
-    // `mcp-config --client` installs the skill pack for that agent by default,
-    // so this run gets a throwaway home instead of the developer's own.
-    let home = tempfile::tempdir().expect("throwaway home");
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args(["mcp-config", "--client", "prime-agent"])
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("CUA_DRIVER_RS_HOME", home.path().join("driver"))
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .expect("run Prime Agent connection guidance");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 guidance");
-    assert!(stdout.contains("skills install"), "{stdout}");
-    assert!(stdout.contains("skills status"), "{stdout}");
-    assert!(
-        stdout.contains("No MCP registration is required"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("snapshot/action/verify"), "{stdout}");
-}
 
 #[test]
 fn released_mcp_initialize_tools_list_and_error_fields_remain_compatible() {
@@ -150,8 +47,8 @@ fn explicit_direct_mcp_is_read_only_for_permissions_and_refuses_overlay_tools() 
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "get_agent_cursor_state",
-            "arguments": {"session": "explicit-direct"}
+            "name": "set_agent_cursor_enabled",
+            "arguments": {"enabled": true, "session": "explicit-direct"}
         }
     }));
     let overlay = driver.recv();

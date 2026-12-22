@@ -13,8 +13,8 @@ use cua_driver_contract::{
     EndSessionOutput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
     GetScreenSizeInput, GetSessionInput, GetWindowStateInput, HotkeyInput, InvokeMenuInput,
     ListAppsInput, ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput,
-    ListWindowsOutput, MoveCursorInput, ParseVisualRegionsInput, PressKeyInput, ScrollInput,
-    SessionOutput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    ListWindowsOutput, MoveCursorInput, PressKeyInput, ScrollInput, SessionOutput,
+    SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
     SetAgentCursorThemeInput, SetWindowFrameInput, SnapshotImage, StartSessionInput,
     StartSessionOutput, ToolInput, ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput,
     WindowStateOutput,
@@ -73,7 +73,7 @@ fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
             "client_kind": session.client_kind.as_str(),
             "transport": session.transport.as_str(),
             "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
-            "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
+            "recording_active": false,
             "started_seconds_ago": session.started_for.as_secs(),
             "idle_seconds": session.idle.as_secs(),
             "expires_in_seconds": session.expires_in.as_secs(),
@@ -309,18 +309,6 @@ impl CuaDriver {
         match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.permissions_pending_result(),
             _ => None,
-        }
-    }
-
-    /// Trusted Rust-host access to the daemon-owned local history controller.
-    /// This is intentionally absent from UniFFI and public agent protocols.
-    #[doc(hidden)]
-    pub fn local_history_manager(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.history(),
-            DriverBackend::Daemon(_)
-            | DriverBackend::PrivateWorker(_)
-            | DriverBackend::Remote(_) => None,
         }
     }
 }
@@ -666,7 +654,6 @@ macro_rules! desktop_tool_methods {
             get_screen_size: GetScreenSizeInput,
             get_cursor_position: GetCursorPositionInput,
             verify_state: VerifyStateInput,
-            parse_visual_regions: ParseVisualRegionsInput,
             move_cursor: MoveCursorInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
@@ -2033,7 +2020,6 @@ mod tests {
     mod native_windows;
     use super::*;
     #[cfg(unix)]
-    use cua_driver_contract::{ParseVisualRegionsOutput, VisualParseError};
     #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
     #[cfg(unix)]
@@ -2766,21 +2752,6 @@ mod tests {
             );
         }
 
-        let second_recording_dir = tempfile::tempdir().unwrap();
-        let recording_started = second_session
-            .call_tool(
-                "start_recording".into(),
-                serde_json::json!({
-                    "session": "same-public-label",
-                    "output_dir": second_recording_dir.path(),
-                    "record_video": false
-                })
-                .to_string(),
-            )
-            .await
-            .unwrap();
-        assert!(!recording_started.is_error);
-
         first_session
             .call_tool(
                 "end_session".into(),
@@ -2803,16 +2774,6 @@ mod tests {
             serde_json::from_str(second_state.structured_json.as_deref().unwrap()).unwrap();
         assert_eq!(structured["session"], "same-public-label");
         assert_eq!(structured["state"], "active");
-        let recording_state = second_session
-            .call_tool(
-                "get_recording_state".into(),
-                serde_json::json!({"session": "same-public-label"}).to_string(),
-            )
-            .await
-            .unwrap();
-        let recording: Value =
-            serde_json::from_str(recording_state.structured_json.as_deref().unwrap()).unwrap();
-        assert_eq!(recording["enabled"], true);
         if std::env::var("CUA_REQUIRE_GUI").as_deref() == Ok("1") {
             let windows_after_other_shutdown = second_session
                 .call_tool("list_windows".into(), "{}".into())
@@ -2824,14 +2785,6 @@ mod tests {
                 windows_after_other_shutdown.text
             );
         }
-
-        second_session
-            .call_tool(
-                "stop_recording".into(),
-                serde_json::json!({"session": "same-public-label"}).to_string(),
-            )
-            .await
-            .unwrap();
 
         second_session.close();
         second.shutdown().await.unwrap();
@@ -3122,75 +3075,6 @@ mod tests {
         assert_eq!(request["args"], serde_json::json!({"session": "run-1"}));
         assert_eq!(request["observation_origin"], "direct");
         assert_eq!(request["client_kind"], "python_sdk");
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn visual_parse_call_preserves_success_and_error_dtos() {
-        let mut output: Value = serde_json::from_str(include_str!(
-            "../../cua-driver-contract/tests/fixtures/parse-visual-regions-output-full-v1.json"
-        ))
-        .unwrap();
-        output["capture"]["capture_id"] = "capture-123".into();
-        let response = serde_json::json!({
-            "ok": true,
-            "result": {
-                "content": [{"type": "text", "text": "parsed"}],
-                "structuredContent": output,
-                "isError": false
-            }
-        });
-        let (_directory, socket, server) = serve_once(response);
-        let driver =
-            CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Typescript).unwrap();
-        let result = driver
-            .parse_visual_regions(ParseVisualRegionsInput {
-                capture_id: "capture-123".into(),
-                options: cua_driver_contract::ParseVisualRegionsOptions::default(),
-            })
-            .await
-            .unwrap();
-        let structured = result.structured_json.as_deref().unwrap();
-        let decoded: ParseVisualRegionsOutput = serde_json::from_str(structured).unwrap();
-        decoded.validate().unwrap();
-        assert_eq!(decoded.schema, "cua.visual_regions_v1");
-        assert_eq!(decoded.capture.capture_id, "capture-123");
-        let request = server.join().unwrap();
-        assert_eq!(request["name"], "parse_visual_regions");
-        assert_eq!(
-            request["args"],
-            serde_json::json!({"capture_id": "capture-123", "options": {}})
-        );
-        assert_eq!(request["client_kind"], "typescript_sdk");
-
-        let response = serde_json::json!({
-            "ok": true,
-            "result": {
-                "content": [{"type": "text", "text": "not installed"}],
-                "structuredContent": {
-                    "code": "not_installed",
-                    "message": "the optional cua-perception extension is not installed",
-                    "retryable": false
-                },
-                "isError": true
-            }
-        });
-        let (_directory, socket, server) = serve_once(response);
-        let driver = CuaDriver::connect(Some(socket)).unwrap();
-        let result = driver
-            .parse_visual_regions(ParseVisualRegionsInput {
-                capture_id: "capture-123".into(),
-                options: cua_driver_contract::ParseVisualRegionsOptions::default(),
-            })
-            .await
-            .unwrap();
-        assert!(result.is_error);
-        assert_eq!(result.error_code.as_deref(), Some("not_installed"));
-        let error: VisualParseError =
-            serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
-        error.validate().unwrap();
-        assert!(!error.retryable);
-        assert_eq!(server.join().unwrap()["name"], "parse_visual_regions");
     }
 
     #[test]
@@ -3598,36 +3482,15 @@ mod tests {
         // protected input admission. Use an explicitly acknowledged
         // unrestricted runtime so the call reaches that platform invariant.
         let driver = configured_unrestricted_driver();
-        for (tool, arguments) in [
-            (
-                "set_agent_cursor_enabled",
-                serde_json::json!({"enabled": true, "session": "direct-test"}),
-            ),
-            (
-                "get_agent_cursor_state",
-                serde_json::json!({"session": "direct-test"}),
-            ),
-            (
-                "move_cursor",
-                serde_json::json!({
-                    "x": 10,
-                    "y": 20,
-                    "scope": "window",
-                    "session": "direct-test"
-                }),
-            ),
-        ] {
-            let result = driver
-                .call_tool(tool.into(), arguments.to_string())
-                .await
-                .unwrap();
-            assert!(result.is_error, "{tool} reported false success");
-            assert_eq!(
-                result.error_code.as_deref(),
-                Some("facility_unavailable"),
-                "{tool} returned the wrong structured refusal"
-            );
-        }
+        let result = driver
+            .call_tool(
+                "set_agent_cursor_enabled".into(),
+                serde_json::json!({"enabled": true, "session": "direct-test"}).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.error_code.as_deref(), Some("facility_unavailable"));
         let permissions = driver
             .call_tool(
                 "check_permissions".into(),

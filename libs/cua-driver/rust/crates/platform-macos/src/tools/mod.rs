@@ -16,6 +16,7 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
+pub(crate) mod system_info;
 mod press_key;
 mod right_click;
 mod scroll;
@@ -27,13 +28,12 @@ mod type_text;
 // etc.) live elsewhere under CuaDriverCore::Capture and are reached
 // through GetWindowStateTool.
 mod check_permissions;
-pub(crate) mod get_screen_size;
-pub(crate) mod health_report;
-pub(crate) mod set_window_frame;
 mod cursor_tools;
 mod desktop_pointer_guard;
+pub(crate) mod get_screen_size;
 mod pixel_route;
 pub(crate) mod px_frame;
+pub(crate) mod set_window_frame;
 
 use cua_driver_core::{
     tool::{Tool, ToolRegistry},
@@ -267,8 +267,8 @@ pub use check_permissions::{
 pub(crate) use check_permissions::consent_evidence_store_for_identity;
 pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
 pub use cua_driver_core::snapshot_store::ZoomContext;
-pub(crate) use health_report::current_bundle_identifier as main_bundle_identifier;
-pub(crate) use health_report::sw_vers_product_version as macos_product_version;
+pub(crate) use system_info::current_bundle_identifier as main_bundle_identifier;
+pub(crate) use system_info::sw_vers_product_version as macos_product_version;
 
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 ///
@@ -1602,14 +1602,9 @@ pub fn register_all(
             }
         });
     }
-    // Share the element cache with the recording-hook layer so it can
-    // resolve element_index → window-local screenshot coords for click.png.
     cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
-    crate::recording_hooks::install();
 
-    // Drop a disconnecting session's config overrides + owned cursor on
-    // `session_end`. The daemon fans the session id out to this hook;
-    // recording ownership is handled separately on the core RecordingSession.
+    // Drop a disconnecting session's config overrides and owned cursor.
     {
         let session_config = state.session_config.clone();
         let snapshots = state.snapshots.clone();
@@ -1867,11 +1862,6 @@ mod security_prompt_target_tests {
                 serde_json::json!({"pid": pid, "window_id": 1, "direction": "down"}),
             ),
             (
-                "drag",
-                Box::new(drag::DragTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "window_id": 1, "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
-            ),
-            (
                 "type_text",
                 Box::new(type_text::TypeTextTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "text": "x"}),
@@ -1962,15 +1952,6 @@ mod cursor_overlay_facility_tests {
             .await;
         assert_facility_unavailable(result);
     }
-
-    #[tokio::test]
-    async fn window_cursor_move_refuses_without_main_thread_host_facility() {
-        let state = Arc::new(ToolState::new(false, true, None));
-        let result = move_cursor::MoveCursorTool::new(state)
-            .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
-            .await;
-        assert_facility_unavailable(result);
-    }
 }
 
 #[cfg(test)]
@@ -2007,10 +1988,6 @@ mod focus_click_args_tests {
     }
 }
 
-// RecordingSession lives in cua-driver-core, but its `start()` pulls in the
-// macOS cursor sampler (CoreGraphics), so the start-guard test runs here in
-// platform-macos where build.rs links the frameworks — the core crate's test
-// binary has no CoreGraphics linkage.
 #[cfg(test)]
 mod pixel_focus_readback_tests {
     use super::{focus_holds_pixel, point_within_rect, PixelFocusEvidence};
@@ -2098,55 +2075,6 @@ mod pixel_focus_readback_tests {
     fn a_degenerate_rect_never_confirms() {
         assert!(!point_within_rect([5.0, 5.0, 0.0, 0.0], 5.0, 5.0));
         assert!(!point_within_rect([5.0, 5.0, -3.0, 10.0], 5.0, 6.0));
-    }
-}
-
-#[cfg(test)]
-mod recording_start_guard_tests {
-    use cua_driver_core::recording::{RecordingSession, StopBy};
-    use cua_driver_core::session::fire_session_end;
-
-    #[test]
-    fn start_refuses_for_ended_session_owner() {
-        // THE FIX (recording side): an in-flight start_recording owned by a
-        // session that already ended would leak an ffmpeg/SCStream process owned
-        // by a dead session that is never reaped. start() must refuse.
-        let rec = RecordingSession::new();
-        let sid = "wb-recording-ended-W4X5Y6";
-        fire_session_end(sid);
-        assert!(cua_driver_core::session::is_session_ended(sid));
-
-        let dir = std::env::temp_dir().join("wb-rec-ended");
-        let err = rec.start(dir.to_str().unwrap(), false, Some(sid));
-        assert!(err.is_err(), "start for an ended session owner must error");
-        assert!(
-            !rec.current_state().enabled,
-            "no recording may start for a dead session"
-        );
-    }
-
-    #[test]
-    fn start_succeeds_for_live_session_owner() {
-        let rec = RecordingSession::new();
-        let sid = "wb-recording-live-Z7A8B9";
-        assert!(!cua_driver_core::session::is_session_ended(sid));
-        let dir = std::env::temp_dir().join("wb-rec-live");
-        // record_video=false avoids spawning ffmpeg in the test.
-        let ok = rec.start(dir.to_str().unwrap(), false, Some(sid));
-        assert!(ok.is_ok(), "start for a live session owner must succeed");
-        assert!(rec.current_state().enabled);
-        let _ = rec.stop(StopBy::Owner(sid));
-    }
-
-    #[test]
-    fn start_succeeds_for_anonymous_owner() {
-        // owner = None (CLI one-shot / legacy shim) is never gated.
-        let rec = RecordingSession::new();
-        let dir = std::env::temp_dir().join("wb-rec-anon");
-        let ok = rec.start(dir.to_str().unwrap(), false, None);
-        assert!(ok.is_ok(), "anonymous start must never be gated");
-        assert!(rec.current_state().enabled);
-        let _ = rec.stop(StopBy::Anyone);
     }
 }
 

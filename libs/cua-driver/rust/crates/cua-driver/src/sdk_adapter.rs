@@ -398,7 +398,7 @@ impl SdkAdapter {
                 "transport": session.transport.as_str(),
                 "owner_short_id": owner_short_id,
                 "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
-                "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
+                "recording_active": false,
                 "started_seconds_ago": session.started_for.as_secs(),
                 "idle_seconds": session.idle.as_secs(),
                 "expires_in_seconds": session.expires_in.as_secs(),

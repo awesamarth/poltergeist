@@ -29,7 +29,6 @@ use super::engine::{
     ViewportClip, DIALOG_SUBSCRIPTION_TIMEOUT,
 };
 use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
-use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
     BrowserVisualActionKind, PrepareAction, PrepareProfile, PrepareProfileMode, PrepareRequest,
     PrepareStrategy,
@@ -38,7 +37,7 @@ use super::pointer::BrowserPointerTool;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::session_schema as schema_session;
 use super::store::BrowserActionKind;
-use super::types::{BindingQuality, EndpointAccessClass};
+use super::types::BindingQuality;
 
 /// Register the complete browser surface against one shared engine. Platform
 /// crates call this from their `register_all` after constructing the
@@ -1429,195 +1428,6 @@ fn isolated_session_lifecycle(
     }))
 }
 
-// ── browser_motion_policy ────────────────────────────────────────────────────
-
-pub struct BrowserMotionPolicyTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserMotionPolicyTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "browser_motion_policy".into(),
-            description: "Apply or clear the standard prefers-reduced-motion media \
-                emulation for one exactly-bound driver-owned browser tab. This is an \
-                explicit experimental performance/accessibility policy: it does not \
-                inject CSS, freeze timers, video, canvas, or WebGL, and refuses \
-                existing user profiles in v0."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target_id": schema_target_id(),
-                    "tab_id": schema_tab_id(),
-                    "session": schema_session(),
-                    "mode": {
-                        "type": "string",
-                        "enum": ["reduce", "default"],
-                        "description": "reduce emulates prefers-reduced-motion: reduce; default clears the emulated media-feature override."
-                    }
-                },
-                "required": ["target_id", "tab_id", "mode"],
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            open_world: true,
-        };
-        Self { def, engine }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserMotionPolicyTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
-            browser_resource_ownership(&self.engine, args).await
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_motion_policy").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, mode) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("mode"),
-        ) {
-            (Ok(target), Ok(tab), Ok(mode)) => (target, tab, mode),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return error,
-        };
-        let motion_policy = match BrowserMotionPolicy::parse(&mode) {
-            Ok(policy) => policy,
-            Err(error) => return ToolResult::error(error),
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(validated) => validated,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-
-        if validated.record.endpoint_access_class != EndpointAccessClass::DriverOwned {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "browser_motion_policy v0 is limited to driver-owned isolated browser tabs; existing user profiles and embedded applications are unchanged",
-            )
-            .with_detail(json!({
-                "reason": "motion_policy_driver_owned_only",
-                "endpoint_access_class": validated.record.endpoint_access_class,
-                "requested_mode": mode,
-            }))
-            .to_tool_result();
-        }
-
-        // Chromium keeps an emulation override only while the session that
-        // set it stays attached, and revalidation attaches a fresh session
-        // per call. The session that set this tab's override stays its holder,
-        // even after a failed call that may have applied it, until a clear
-        // succeeds or the session is gone, and both modes go to it.
-        let conn = &validated.conn;
-        let cdp_target_id = &validated.tab.cdp_target_id;
-        let send = |cdp_session: String| async move {
-            let sent = conn
-                .call(
-                    Some(&cdp_session),
-                    "Emulation.setEmulatedMedia",
-                    motion_policy.cdp_params(),
-                )
-                .await;
-            let gone = sent.as_ref().is_err_and(is_session_not_found);
-            if gone || (sent.is_ok() && motion_policy == BrowserMotionPolicy::Default) {
-                conn.clear_media_override_session(cdp_target_id, &cdp_session);
-            }
-            (sent.map(|_| ()), gone)
-        };
-        let applied = match (motion_policy, conn.media_override_session(cdp_target_id)) {
-            (BrowserMotionPolicy::Default, None) => Ok(()),
-            (BrowserMotionPolicy::Default, Some(holder)) => match send(holder).await {
-                // The holder's session ended, taking its override along.
-                (Err(_), true) => Ok(()),
-                (result, _) => result,
-            },
-            (BrowserMotionPolicy::Reduce, holder) => {
-                let on_holder = match holder {
-                    Some(holder) => match send(holder).await {
-                        (Err(_), true) => None,
-                        (result, _) => Some(result),
-                    },
-                    None => None,
-                };
-                match on_holder {
-                    Some(result) => result,
-                    None => {
-                        // Recorded before sending, so a detach during the
-                        // call removes it again.
-                        conn.set_media_override_session(cdp_target_id, &validated.cdp_session);
-                        send(validated.cdp_session.clone()).await.0
-                    }
-                }
-            }
-        };
-
-        match applied {
-            Ok(()) => ToolResult::text(format!("browser motion policy for {tab_id}: {mode}"))
-                .with_structured(json!({
-                    "status": "ok",
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "mode": mode,
-                    "prefer_reduced_motion": motion_policy.prefers_reduced_motion(),
-                    "browser_generation": validated.record.generation,
-                    "scope": "driver_owned_tab",
-                    "css_injected": false,
-                })),
-            Err(error) => ToolResult::error(format!("Emulation.setEmulatedMedia failed: {error}")),
-        }
-    }
-}
-
-/// Chromium's answer for a command on a session that no longer exists.
-fn is_session_not_found(error: &anyhow::Error) -> bool {
-    error.to_string().contains("(-32001)")
-}
-
 // ── browser_navigate ─────────────────────────────────────────────────────────
 
 pub struct BrowserNavigateTool {
@@ -2038,7 +1848,8 @@ impl Tool for BrowserCloseTabTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id")) {
+        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
+        {
             (Ok(t), Ok(tab)) => (t, tab),
             (Err(e), _) | (_, Err(e)) => return e,
         };
@@ -2047,7 +1858,11 @@ impl Tool for BrowserCloseTabTool {
             Err(e) => return e,
         };
         let expect_url = args.opt_str("expect_url");
-        let _mutation = match self.engine.lock_mutation(&session, &target_id, &tab_id).await {
+        let _mutation = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
             Ok(guard) => guard,
             Err(refusal) => return refusal.to_tool_result(),
         };
@@ -2062,7 +1877,11 @@ impl Tool for BrowserCloseTabTool {
         let conn = &validated.conn;
         let cdp_target_id = validated.tab.cdp_target_id.clone();
         let info = conn
-            .call(None, "Target.getTargetInfo", json!({ "targetId": cdp_target_id }))
+            .call(
+                None,
+                "Target.getTargetInfo",
+                json!({ "targetId": cdp_target_id }),
+            )
             .await;
         let url = info
             .as_ref()
@@ -2084,13 +1903,19 @@ impl Tool for BrowserCloseTabTool {
             }
         }
         let closed = conn
-            .call(None, "Target.closeTarget", json!({ "targetId": cdp_target_id }))
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": cdp_target_id }),
+            )
             .await;
         match closed {
             Ok(result) if result.get("success").and_then(Value::as_bool) != Some(false) => {
-                self.engine.store.update_target(&session, &target_id, |rec| {
-                    rec.tabs.shift_remove(&tab_id);
-                });
+                self.engine
+                    .store
+                    .update_target(&session, &target_id, |rec| {
+                        rec.tabs.shift_remove(&tab_id);
+                    });
                 ToolResult::text(format!("closed tab {tab_id}")).with_structured(json!({
                     "status": "ok",
                     "target_id": target_id,
@@ -2501,7 +2326,12 @@ impl BrowserClickTool {
                     let metrics = conn
                         .call(Some(cdp), "Page.getLayoutMetrics", json!({}))
                         .await
-                        .map_err(|_| BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, "Page.getLayoutMetrics failed"))?;
+                        .map_err(|_| {
+                            BrowserRefusal::new(
+                                BrowserRefusalCode::BrowserRouteUnavailable,
+                                "Page.getLayoutMetrics failed",
+                            )
+                        })?;
                     let css_width = metrics["cssLayoutViewport"]["clientWidth"]
                         .as_f64()
                         .filter(|w| *w > 0.0)
@@ -3273,7 +3103,10 @@ impl BrowserTypeTool {
                 entry
             }
             (None, Some(at)) => {
-                let (Some(x), Some(y)) = (at.get("x").and_then(Value::as_f64), at.get("y").and_then(Value::as_f64)) else {
+                let (Some(x), Some(y)) = (
+                    at.get("x").and_then(Value::as_f64),
+                    at.get("y").and_then(Value::as_f64),
+                ) else {
                     return Ok(ToolResult::error("at needs numeric x and y"));
                 };
                 let width = at.get("viewport_width").and_then(Value::as_f64);
@@ -4274,203 +4107,6 @@ impl Tool for BrowserDialogTool {
     }
 }
 
-// ── browser_set_input_files ─────────────────────────────────────────────────
-
-pub struct BrowserSetInputFilesTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserSetInputFilesTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        Self {
-            def: ToolDef {
-                name: "browser_set_input_files".into(),
-                description: "Assign one or more explicit absolute local files to an exact live <input type=file> ref through CDP. This bypasses native file pickers, rejects symlinks and non-regular files, and never returns local paths.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": schema_target_id(),
-                        "tab_id": schema_tab_id(),
-                        "session": schema_session(),
-                        "ref": schema_ref(),
-                        "files": {
-                            "type": "array", "minItems": 1, "maxItems": 32,
-                            "description": "Absolute paths of 1 to 32 local regular files to assign to the input.",
-                            "items": { "type": "string", "description": "Absolute path to one local regular file." }
-                        }
-                    },
-                    "required": ["target_id", "tab_id", "ref", "files"],
-                    "additionalProperties": true
-                }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: true,
-            },
-            engine,
-        }
-    }
-}
-
-fn validated_upload_paths(args: &Value) -> Result<Vec<String>, ToolResult> {
-    let Some(files) = args.get("files").and_then(Value::as_array) else {
-        return Err(ToolResult::error(
-            "files must be a non-empty array of absolute paths",
-        ));
-    };
-    if files.is_empty() || files.len() > 32 {
-        return Err(ToolResult::error(
-            "files must contain between 1 and 32 paths",
-        ));
-    }
-    files
-        .iter()
-        .map(|value| {
-            let raw = value
-                .as_str()
-                .ok_or_else(|| ToolResult::error("every files entry must be a string"))?;
-            let path = std::path::Path::new(raw);
-            if !path.is_absolute() {
-                return Err(ToolResult::error("every upload path must be absolute"));
-            }
-            let metadata = std::fs::symlink_metadata(path)
-                .map_err(|_| ToolResult::error("an approved upload path does not exist"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(ToolResult::error(
-                    "upload paths must name regular files directly, not links or directories",
-                ));
-            }
-            std::fs::canonicalize(path)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|_| ToolResult::error("an upload path could not be canonicalized"))
-        })
-        .collect()
-}
-
-#[async_trait]
-impl Tool for BrowserSetInputFilesTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, ext_ref) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("ref"),
-        ) {
-            (Ok(target), Ok(tab), Ok(ext_ref)) => (target, tab, ext_ref),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return error,
-        };
-        let files = match validated_upload_paths(&args) {
-            Ok(files) => files,
-            Err(error) => return error,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(validated) => validated,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let entry = match self
-            .engine
-            .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)
-        {
-            Ok(entry) => entry,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        if entry.semantic && !entry.actions.contains(&BrowserActionKind::Upload) {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                "the semantic ref is not a file-upload control",
-            )
-            .to_tool_result();
-        }
-        let cdp_session = match self
-            .engine
-            .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
-            .await
-        {
-            Ok(session) => session,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let described = match validated
-            .conn
-            .call(
-                Some(&cdp_session),
-                "DOM.describeNode",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await
-        {
-            Ok(node) => node,
-            Err(_) => {
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    "the upload ref no longer resolves in the live page",
-                )
-                .to_tool_result()
-            }
-        };
-        let node = &described["node"];
-        let attributes = node["attributes"].as_array().cloned().unwrap_or_default();
-        let is_file_input = node["nodeName"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("input"))
-            && attributes.chunks_exact(2).any(|pair| {
-                pair[0]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("type"))
-                    && pair[1]
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case("file"))
-            });
-        if !is_file_input {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                "the live ref is not an input[type=file] element",
-            )
-            .to_tool_result();
-        }
-        match validated
-            .conn
-            .call(
-                Some(&cdp_session),
-                "DOM.setFileInputFiles",
-                json!({ "backendNodeId": entry.backend_node_id, "files": files }),
-            )
-            .await
-        {
-            Ok(_) => ToolResult::text(format!("assigned {} file(s) in {tab_id}", files.len()))
-                .with_structured(json!({
-                    "status": "ok", "target_id": target_id, "tab_id": tab_id,
-                    "ref": ext_ref, "frame": entry.frame.kind.as_str(), "file_count": files.len()
-                })),
-            Err(error) => BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                format!("the browser refused the exact file input assignment: {error}"),
-            )
-            .to_tool_result(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4877,10 +4513,6 @@ mod tests {
                 "browser_navigate",
             ),
             (
-                BrowserMotionPolicyTool::new(e.clone()).def().clone(),
-                "browser_motion_policy",
-            ),
-            (
                 BrowserClickTool::new(e.clone()).def().clone(),
                 "browser_click",
             ),
@@ -4897,14 +4529,6 @@ mod tests {
                 "browser_dialog",
             ),
             (
-                BrowserSetInputFilesTool::new(e.clone()).def().clone(),
-                "browser_set_input_files",
-            ),
-            (
-                BrowserDownloadTool::new(e.clone()).def().clone(),
-                "browser_download",
-            ),
-            (
                 BrowserPointerTool::new(e.clone()).def().clone(),
                 "browser_pointer",
             ),
@@ -4918,30 +4542,37 @@ mod tests {
         for def in [
             BrowserPrepareTool::new(e.clone()).def().clone(),
             BrowserNavigateTool::new(e.clone()).def().clone(),
-            BrowserMotionPolicyTool::new(e.clone()).def().clone(),
             BrowserClickTool::new(e.clone()).def().clone(),
             BrowserTypeTool::new(e.clone()).def().clone(),
             BrowserSelectTool::new(e.clone()).def().clone(),
             BrowserDialogTool::new(e.clone()).def().clone(),
-            BrowserSetInputFilesTool::new(e.clone()).def().clone(),
-            BrowserDownloadTool::new(e.clone()).def().clone(),
             BrowserPointerTool::new(e.clone()).def().clone(),
         ] {
             assert!(def.open_world, "{} can affect open-world state", def.name);
         }
-        assert!(BrowserDownloadTool::new(e.clone()).def().destructive);
     }
 
     #[test]
-    fn upload_paths_are_absolute_regular_files_and_outputs_need_no_path() {
-        let path = std::env::temp_dir().join(format!("cua-upload-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"fixture").unwrap();
-        let args = json!({ "files": [path.to_string_lossy()] });
-        let validated = validated_upload_paths(&args).unwrap();
-        assert_eq!(validated.len(), 1);
-        assert!(std::path::Path::new(&validated[0]).is_absolute());
-        assert!(validated_upload_paths(&json!({ "files": ["relative.txt"] })).is_err());
-        std::fs::remove_file(path).unwrap();
+    fn registration_registers_all_browser_tools() {
+        let e = engine();
+        let mut registry = ToolRegistry::new();
+        register_browser_tools(&e, &mut registry);
+        let names: Vec<&str> = registry.tool_names().collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_browser_state",
+                "browser_prepare",
+                "browser_navigate",
+                "browser_open_tab",
+                "browser_close_tab",
+                "browser_click",
+                "browser_type",
+                "browser_select",
+                "browser_dialog",
+                "browser_pointer",
+            ]
+        );
     }
 
     #[tokio::test]
