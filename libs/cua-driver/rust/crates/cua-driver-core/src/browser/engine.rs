@@ -509,11 +509,34 @@ const CLICK_TARGET_JS: &str = r#"(x, y, want) => {
       return n === wantName || (n.length <= 2 * wantName.length + 20 && n.includes(wantName)) ||
         (n.length >= 3 && 2 * n.length >= wantName.length && wantName.includes(n));
     }));
+  // A clickable that is no standard control (a card a script makes clickable: X's notifications) has an
+  // accessibility name built from its parts, which no single element carries. When the caller gives the
+  // element's box, an ancestor of the hit with that exact box whose content holds most of the name's
+  // words is that element (another card in its place would name other people).
+  const f = want.frame;
+  const tol = (n) => Math.max(3, n * 0.02);
+  const sameBox = (e) => {
+    if (!f) return false;
+    const r = e.getBoundingClientRect();
+    return Math.abs(r.left - f.x) <= tol(f.w) && Math.abs(r.top - f.y) <= tol(f.h) &&
+      Math.abs(r.width - f.w) <= tol(f.w) && Math.abs(r.height - f.h) <= tol(f.h);
+  };
+  const wantWords = wantName.split(/[^\p{L}\p{N}@#]+/u).filter((w) => w.length > 1);
+  const holdsName = (e) => {
+    if (!wantWords.length) return false;
+    const parts = [e.textContent];
+    for (const d of e.querySelectorAll("[aria-label],img[alt]")) parts.push(d.getAttribute("aria-label"), d.getAttribute("alt"));
+    const text = norm(parts.filter(Boolean).join(" "));
+    return wantWords.filter((w) => text.includes(w)).length * 10 >= wantWords.length * 7;
+  };
   // The pressed element is the hit one or an interactive ancestor; never a plain wrapper whose text
   // merely contains the name.
   const owner = (hit) => {
     for (let e = hit, n = 0; e && e.nodeType === 1 && n < 12; e = up(e), n++) {
       if ((e === hit || e.matches(INTERACTIVE)) && isIt(e)) return e;
+    }
+    for (let e = hit, n = 0; f && e && e.nodeType === 1 && n < 16; e = up(e), n++) {
+      if (sameBox(e) && holdsName(e)) return e;
     }
     return null;
   };

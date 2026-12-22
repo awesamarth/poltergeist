@@ -2121,7 +2121,14 @@ impl BrowserClickTool {
                         "description": "Coordinate clicks: the element the point must press, checked right before dispatch. If it moved, its unique visible match is clicked instead; otherwise nothing is sent (browser_ref_stale).",
                         "properties": {
                             "name": { "type": "string", "description": "Its accessible name (visible text, aria-label, title or alt)." },
-                            "href": { "type": "string", "description": "For a link: its exact resolved URL." }
+                            "href": { "type": "string", "description": "For a link: its exact resolved URL." },
+                            "frame": {
+                                "type": "object",
+                                "description": "Its box, in the same units and origin as x/y. Lets a clickable that is no standard control (a card made clickable by a script) be recognised by its box and content.",
+                                "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "w": { "type": "number" }, "h": { "type": "number" } },
+                                "required": ["x", "y", "w", "h"],
+                                "additionalProperties": false
+                            }
                         },
                         "required": ["name"],
                         "additionalProperties": false
@@ -2458,6 +2465,8 @@ impl BrowserClickTool {
 
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
         // A ref's point must hit-test to the ref, or the event lands elsewhere.
+        // CSS px per caller unit (1 unless the caller measured in screen points, viewport_width).
+        let mut point_scale = 1.0_f64;
         let (mut x, mut y) = match (backend_node_id, coords) {
             (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
             (None, Some(pt)) => match args.opt_f64("viewport_width").filter(|w| *w > 0.0) {
@@ -2472,7 +2481,8 @@ impl BrowserClickTool {
                         .as_f64()
                         .filter(|w| *w > 0.0)
                         .ok_or_else(|| BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, "the tab reported no viewport width"))?;
-                    (pt.0 * css_width / width, pt.1 * css_width / width)
+                    point_scale = css_width / width;
+                    (pt.0 * point_scale, pt.1 * point_scale)
                 }
                 None => pt,
             },
@@ -2524,7 +2534,16 @@ impl BrowserClickTool {
         // A coordinate click with `expect`: the point must still press that element
         // (after focus emulation, which can draw over it), or nothing is sent.
         if let (None, Some(expect)) = (backend_node_id, args.get("expect").filter(|e| e.is_object())) {
-            let check = BrowserEngine::check_click_target(conn, cdp, &validated.tab.tab_id, (x, y), expect).await;
+            // The expected element's box, when given, is in the caller's units like x/y.
+            let mut expect = expect.clone();
+            if let Some(frame) = expect.get_mut("frame").and_then(Value::as_object_mut) {
+                for key in ["x", "y", "w", "h"] {
+                    if let Some(v) = frame.get(key).and_then(Value::as_f64) {
+                        frame.insert(key.to_owned(), json!(v * point_scale));
+                    }
+                }
+            }
+            let check = BrowserEngine::check_click_target(conn, cdp, &validated.tab.tab_id, (x, y), &expect).await;
             match check {
                 Ok(v) if v["hit"] == true => {
                     if let (Some(nx), Some(ny)) = (v["x"].as_f64(), v["y"].as_f64()) {
