@@ -2094,8 +2094,9 @@ impl BrowserEngine {
             }
         }
         // jevdrive fork: browser windows that share this window's frame (two maximized windows).
-        // Each one's selected tab is known exactly (tab strip). The focused one is the window the
-        // user is in: only its selected page has document focus while the browser is in front.
+        // Each one's selected tab is known exactly (tab strip). The focused window covers the others,
+        // so of their selected pages only its own is visible. (Not document focus: a new tab's focus
+        // is in the address bar.)
         if let (BindingOutcome::Ambiguous(_), Some(active)) = (&correlation, &active) {
             let near = |a: f64, b: f64| (a - b).abs() <= BOUNDS_TOLERANCE_PX;
             let shown: Vec<&CdpWindowCandidate> = candidates
@@ -2110,15 +2111,13 @@ impl BrowserEngine {
                 .collect();
             let mut pick = None;
             if self.platform.focused_native_window(pid).await == Some(window_id) {
-                // Focus is exclusive: one page saying so proves its window; an unreadable page
-                // (a browser page like the new tab) never contradicts it.
-                let mut focused = Vec::new();
+                let mut visible = Vec::new();
                 for c in &shown {
-                    if probe_page(&conn, c, "document.hasFocus()").await.and_then(|v| v.as_bool()) == Some(true) {
-                        focused.push(*c);
+                    if probe_tab_visibility(&conn, c).await == Some(true) {
+                        visible.push(*c);
                     }
                 }
-                if let [c] = focused.as_slice() {
+                if let [c] = visible.as_slice() {
                     pick = Some((*c).clone());
                 }
             }
@@ -3890,12 +3889,13 @@ async fn probe_tab_visibility(conn: &CdpConnection, tab: &CdpWindowCandidate) ->
 async fn probe_page(conn: &CdpConnection, tab: &CdpWindowCandidate, expression: &str) -> Option<Value> {
     use std::time::Duration;
     const LIMIT: Duration = Duration::from_millis(500);
-    if !tab.url.starts_with("https://") && !tab.url.starts_with("http://") {
-        return None;
-    }
     let context = crate::tool::current_dispatch_authorization_context();
     let manifest = context.as_deref().and_then(|c| c.capability_manifest());
     if let Some(m) = manifest {
+        // A browser page (the new tab) has no origin a manifest could allow.
+        if !tab.url.starts_with("https://") && !tab.url.starts_with("http://") {
+            return None;
+        }
         authorize_live_browser_origin(Some(m), &tab.url).ok()?;
     }
     let attached = conn
@@ -3914,7 +3914,11 @@ async fn probe_page(conn: &CdpConnection, tab: &CdpWindowCandidate, expression: 
             .await
             .ok()?;
         let frame = tree.pointer("/frameTree/frame")?;
-        if frame.get("url")?.as_str()?.split('#').next() != tab.url.split('#').next() {
+        // The page must still be the one listed. Browser pages go by two names (the tab list says
+        // chrome://newtab, its document chrome://new-tab-page).
+        if tab.url.starts_with("http")
+            && frame.get("url")?.as_str()?.split('#').next() != tab.url.split('#').next()
+        {
             return None;
         }
         let world = conn
