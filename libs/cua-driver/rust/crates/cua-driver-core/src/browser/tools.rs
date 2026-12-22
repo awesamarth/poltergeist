@@ -629,6 +629,17 @@ fn screenshot_request(args: &Value) -> Result<TabScreenshotRequest, ToolResult> 
     })
 }
 
+/// jevdrive fork: a tab's id is minted anew on every read, so a caller can't tell that two reads show
+/// the same tab. `key` stays the same for one tab while this daemon runs (a salted hash of its CDP
+/// target, so no CDP id is exposed).
+fn stable_tab_key(cdp_target_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    let digest = Sha256::digest(format!("{salt}:{cdp_target_id}").as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 fn format_bind_result(target_id: String, record: &super::store::TargetRecord) -> ToolResult {
     use std::fmt::Write as _;
 
@@ -638,6 +649,7 @@ fn format_bind_result(target_id: String, record: &super::store::TargetRecord) ->
         .map(|t| {
             json!({
                 "tab_id": t.tab_id,
+                "key": stable_tab_key(&t.cdp_target_id),
                 "title": t.title,
                 "url": t.url,
                 "active": t.active,
