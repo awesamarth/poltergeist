@@ -1856,6 +1856,24 @@ impl BrowserEngine {
         .await
     }
 
+    /// jevdrive fork: whether this tab is the one shown. CDP has no selected-tab bit; a page is
+    /// "visible" only while it is the selected tab of a window on screen (a background tab is "hidden").
+    pub(crate) async fn tab_visibility(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        self.evaluate_bound_tab(
+            session,
+            target_id,
+            tab_id,
+            r#"({ visible: document.visibilityState === "visible", focused: document.hasFocus(), url: location.href })"#,
+            "visibility read",
+        )
+        .await
+    }
+
     pub(crate) async fn links(
         &self,
         session: &str,

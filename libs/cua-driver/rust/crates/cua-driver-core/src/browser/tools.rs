@@ -739,6 +739,10 @@ impl GetBrowserStateTool {
                         "default": false,
                         "description": "With target_id and tab_id, return up to 5000 unique rendered links from the top document and open shadow roots instead of a snapshot. Cannot be combined with watch."
                     },
+                    "visibility": {
+                        "type": "boolean",
+                        "description": "Snapshot mode: only whether this tab is the one shown (visible: the selected tab of a window on screen; focused: and that window has focus), and its URL. No snapshot."
+                    },
                     "snapshot_format": {
                         "type": "string",
                         "enum": ["dom_refs_v1", "semantic_v2"],
@@ -915,6 +919,19 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            if args.get("visibility").and_then(Value::as_bool) == Some(true) {
+                return match self.engine.tab_visibility(&session, &target_id, &tab_id).await {
+                    Ok(v) => ToolResult::text(format!("visibility of {tab_id}: {v}")).with_structured(json!({
+                        "status": "ok",
+                        "target_id": target_id,
+                        "tab_id": tab_id,
+                        "visible": v.get("visible").cloned().unwrap_or(Value::Null),
+                        "focused": v.get("focused").cloned().unwrap_or(Value::Null),
+                        "url": v.get("url").cloned().unwrap_or(Value::Null),
+                    })),
+                    Err(refusal) => refusal.to_tool_result(),
+                };
+            }
             if links {
                 return match self.engine.links(&session, &target_id, &tab_id).await {
                     Ok(reply) => {
