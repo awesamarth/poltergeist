@@ -2110,15 +2110,29 @@ impl BrowserEngine {
                 })
                 .collect();
             let mut pick = None;
-            if self.platform.focused_native_window(pid).await == Some(window_id) {
+            if let Some(focused) = self.platform.focused_native_window(pid).await {
                 let mut visible = Vec::new();
                 for c in &shown {
                     if probe_tab_visibility(&conn, c).await == Some(true) {
                         visible.push(*c);
                     }
                 }
-                if let [c] = visible.as_slice() {
-                    pick = Some((*c).clone());
+                if let [front] = visible.as_slice() {
+                    if focused == window_id {
+                        pick = Some((*front).clone());
+                    } else if let [a, b] = shown.as_slice() {
+                        // The other of the two, when the focused window is the one covering it.
+                        let covers = self
+                            .platform
+                            .native_window(pid, focused)
+                            .await
+                            .is_ok_and(|w| near(w.bounds.x, native.bounds.x) && near(w.bounds.y, native.bounds.y)
+                                && near(w.bounds.width, native.bounds.width) && near(w.bounds.height, native.bounds.height));
+                        if covers {
+                            let other = if a.cdp_target_id == front.cdp_target_id { b } else { a };
+                            pick = Some((*other).clone());
+                        }
+                    }
                 }
             }
             if pick.is_none() {
