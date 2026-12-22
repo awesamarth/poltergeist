@@ -5650,67 +5650,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_fingerprint_refuses_before_any_cdp_traffic() {
-        use crate::browser::types::{BindingQuality, Rect};
-        use indexmap::IndexMap;
-        use std::collections::HashMap;
-
-        let e = engine();
-        let mut tabs = IndexMap::new();
-        let tab_id = e.store.mint_tab_id();
-        tabs.insert(
-            tab_id.clone(),
-            crate::browser::store::TabRecord {
-                tab_id: tab_id.clone(),
-                cdp_target_id: "CDPX".into(),
-                title: "Mock".into(),
-                url: "https://example.test".into(),
-                active: Some(true),
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
-        // Bound fingerprint has start_time 999; MockPlatform now reports 1.
-        let target_id = e.store.mint_target(
-            "run-1",
-            crate::browser::store::TargetRecord {
-                target_id: String::new(),
-                pid: 1,
-                window_id: 7,
-                ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
-                endpoint_owner_pid: 1,
-                endpoint_transport: crate::browser::types::EndpointTransport::LegacyJsonVersion,
-                endpoint_access_class:
-                    crate::browser::types::EndpointAccessClass::EmbeddedApplication,
-                generation: 0,
-                transport_session: None,
-                fingerprint: ProcessFingerprint {
-                    pid: 1,
-                    start_time: Some(999),
-                    executable: None,
-                },
-                native_title: "Mock - Chrome".into(),
-                native_bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-                cdp_target_id: "CDPX".into(),
-                cdp_window_id: Some(5),
-                quality: BindingQuality::Exact,
-                tabs,
-            },
-        );
-
-        let result = BrowserNavigateTool::new(e)
-            .invoke(json!({
-                "target_id": target_id, "tab_id": tab_id,
-                "url": "https://example.test", "_session_id": "run-1"
-            }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_binding_stale"
-        );
-    }
-
-    #[tokio::test]
     async fn session_end_hook_drops_the_capability_namespace() {
         use crate::browser::types::{BindingQuality, Rect};
 

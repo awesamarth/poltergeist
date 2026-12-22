@@ -677,97 +677,11 @@ mod tests {
     /// a silent no-op on one platform (trycua/cua#2884).
     const ACCEPTED_DEFAULTS: &[(&str, &[(&str, &str)])] = &[
         (
-            "platform-linux/src/browser_platform.rs",
-            &[
-                (
-                    "native_windows",
-                    "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
-                ),
-                (
-                    "focused_native_window",
-                    "not implemented (this fork ships macOS only); ambiguous binds fall back to the title",
-                ),
-                (
-                    "spawn_isolated_browser",
-                    "the driver launches the isolated browser with its own credentials",
-                ),
-                (
-                    "security_prompt_open",
-                    "isolated launches pass --password-store=basic, so no keyring prompt is raised",
-                ),
-                (
-                    "existing_profile_attach_background_limitation",
-                    "existing-profile attachment does not bring the browser forward",
-                ),
-                (
-                    "guard_background_attach",
-                    "only consulted when an attach background limitation is declared",
-                ),
-                (
-                    "watch_browser_foreground",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "frontmost_app_pid",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "restore_frontmost_app",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "discover_spawned_endpoint",
-                    "the spawned browser owns its listener; launcher handoff is Windows-only",
-                ),
-            ],
-        ),
-        (
             "platform-macos/src/browser/platform.rs",
             &[
                 (
                     "discover_spawned_endpoint",
                     "the spawned browser owns its listener; launcher handoff is Windows-only",
-                ),
-            ],
-        ),
-        (
-            "platform-windows/src/browser_platform.rs",
-            &[
-                (
-                    "native_windows",
-                    "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
-                ),
-                (
-                    "focused_native_window",
-                    "not implemented (this fork ships macOS only); ambiguous binds fall back to the title",
-                ),
-                (
-                    "security_prompt_open",
-                    "Chromium protects its Safe Storage key with DPAPI, which shows no prompt",
-                ),
-                (
-                    "standalone_trusted_input_background_limitation",
-                    "trusted CDP input reaches a background standalone browser without activating it",
-                ),
-                (
-                    "existing_profile_attach_background_limitation",
-                    "existing-profile attachment does not bring the browser forward",
-                ),
-                (
-                    "guard_background_attach",
-                    "only consulted when an attach background limitation is declared",
-                ),
-                (
-                    "watch_browser_foreground",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "frontmost_app_pid",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "restore_frontmost_app",
-                    "not implemented: a foreground attachment leaves the browser in front",
                 ),
             ],
         ),

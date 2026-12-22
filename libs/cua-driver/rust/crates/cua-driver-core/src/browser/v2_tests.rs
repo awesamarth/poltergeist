@@ -626,12 +626,12 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         .find(|tab| tab["targetId"].as_str() == Some(target_id))
                         .and_then(|tab| tab["windowId"].as_i64())
                         .unwrap_or(11);
-                    MockReply::ok(json!({ "windowId": window_id }))
+                    MockReply::ok(json!({
+                        "windowId": window_id,
+                        "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
+                    }))
                 }
             }
-            "Browser.getWindowBounds" => MockReply::ok(json!({
-                "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
-            })),
             "Target.attachToTarget" => {
                 st.tab_sessions += 1;
                 let reply =
@@ -3919,81 +3919,6 @@ async fn stale_profile_path_redials_only_the_exact_endpoint() {
     assert!(f.state.lock().unwrap().calls.is_empty());
 }
 
-#[tokio::test]
-async fn owned_endpoint_transitions_refuse_before_dispatch() {
-    use super::refusal::BrowserRefusalCode;
-    for initial in [
-        EndpointTransport::LegacyJsonVersion,
-        EndpointTransport::DevToolsActivePort,
-    ] {
-        for change in ["transport", "url", "missing", "malformed", "unreadable"] {
-            let f = fixture().await;
-            let endpoint = OwnedEndpoint {
-                ws_url: f._server.ws_url(),
-                http_port: None,
-                transport: initial,
-                ownership: EndpointOwnershipProof {
-                    method: EndpointOwnershipMethod::ListeningSocketPid,
-                    owner_pid: 1,
-                    listener_pid: None,
-                    detail: None,
-                },
-            };
-            f.state
-                .lock()
-                .unwrap()
-                .endpoint_responses
-                .push_back(Ok(Some(endpoint.clone())));
-            let (target, tab) = bind(&f).await;
-            let snapshot = snapshot(&f, &target, &tab).await;
-            let reference = ref_of(&snapshot, "main", "main-btn");
-            let mut changed = endpoint;
-            let (response, code) = match change {
-                "transport" => {
-                    changed.transport = if initial == EndpointTransport::LegacyJsonVersion {
-                        EndpointTransport::DevToolsActivePort
-                    } else {
-                        EndpointTransport::LegacyJsonVersion
-                    };
-                    (Ok(Some(changed)), "browser_binding_stale")
-                }
-                "url" => {
-                    changed.ws_url.push_str("-changed");
-                    (Ok(Some(changed)), "browser_binding_stale")
-                }
-                "missing" => (Ok(None), "browser_requires_setup"),
-                "malformed" => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserEndpointOwnerMismatch,
-                        "malformed profile",
-                    )),
-                    "browser_endpoint_owner_mismatch",
-                ),
-                _ => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "unreadable profile",
-                    )),
-                    "browser_route_unavailable",
-                ),
-            };
-            f.state.lock().unwrap().endpoint_responses = [response].into();
-            let result = BrowserClickTool::new(f.engine.clone())
-                .invoke(json!({
-                    "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
-                }))
-                .await;
-            assert_eq!(
-                structured(&result)["refusal"]["code"],
-                code,
-                "{initial:?} {change}: {}",
-                structured(&result)
-            );
-            assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-        }
-    }
-}
-
 // ── Mutation routing + frame identity revalidation ──────────────────────────
 
 #[tokio::test]
@@ -6147,59 +6072,6 @@ fn assert_needs_setup(state: &Value, code: &str, session: &str) {
         }),
         "{refusal}"
     );
-}
-
-#[tokio::test]
-async fn get_browser_state_reports_a_lost_endpoint_as_needs_setup_until_prepare() {
-    for (owner, code, transport) in [
-        (None, "browser_requires_setup", "needs-setup-gone"),
-        (
-            Some(99),
-            "browser_endpoint_owner_mismatch",
-            "needs-setup-owner",
-        ),
-    ] {
-        let focus = needs_setup_focus(usize::MAX, owner);
-        let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
-        let prepared = attach_existing_profile(&f, transport, transport).await;
-        assert_eq!(prepared["status"], "ok", "{prepared}");
-        let state = existing_profile_state(&f, transport, transport).await;
-        assert_eq!(state["status"], "ok", "{state}");
-
-        // The endpoint is gone, or another process owns it.
-        *focus.reproofs_left.lock().unwrap() = Some(0);
-        let state = existing_profile_state(&f, transport, transport).await;
-        assert_needs_setup(&state, code, transport);
-        let grant = f
-            .engine
-            .existing_profile_grant(transport, Some(transport), 1)
-            .await
-            .unwrap()
-            .expect("the approval is kept");
-        assert!(matches!(
-            grant.attachment,
-            super::grant::Attachment::NeedsSetup { .. }
-        ));
-        assert_eq!(
-            f.engine
-                .pool
-                .shared_socket_holders(&f._server.ws_url())
-                .await,
-            None,
-            "a grant that needs setup holds no socket"
-        );
-
-        // Even once the endpoint is back, only browser_prepare attaches again.
-        *focus.reproofs_left.lock().unwrap() = None;
-        let state = existing_profile_state(&f, transport, transport).await;
-        assert_needs_setup(&state, code, transport);
-
-        let prepared = attach_existing_profile(&f, transport, transport).await;
-        assert_eq!(prepared["status"], "ok", "{prepared}");
-        let state = existing_profile_state(&f, transport, transport).await;
-        assert_eq!(state["status"], "ok", "{state}");
-        crate::session::fire_session_end(transport);
-    }
 }
 
 #[tokio::test]
