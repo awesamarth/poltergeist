@@ -684,6 +684,10 @@ mod tests {
                     "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
                 ),
                 (
+                    "focused_native_window",
+                    "not implemented (this fork ships macOS only); ambiguous binds fall back to the title",
+                ),
+                (
                     "spawn_isolated_browser",
                     "the driver launches the isolated browser with its own credentials",
                 ),
@@ -732,6 +736,10 @@ mod tests {
                 (
                     "native_windows",
                     "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
+                ),
+                (
+                    "focused_native_window",
+                    "not implemented (this fork ships macOS only); ambiguous binds fall back to the title",
                 ),
                 (
                     "security_prompt_open",
