@@ -21,9 +21,11 @@ use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{BrowserProduct, ProcessFingerprint};
 
 /// Idle bound for a live grant, and for a parked socket after its session
-/// ended.
-pub(crate) const GRANT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
-const GRANT_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+/// ended. jevdrive fork: a year, i.e. while the browser and this daemon run. Upstream hung up after 30 idle
+/// minutes (8 hours at most), and every new connection makes the browser ask "Allow remote debugging?" and
+/// come to the front, though the person had already allowed it.
+pub(crate) const GRANT_IDLE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const GRANT_ABSOLUTE_TTL: Duration = GRANT_IDLE_TTL;
 pub const MAX_RECONNECT_ATTEMPTS: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -548,7 +548,7 @@ impl CdpConnection {
 
 /// Absolute bound measured from the browser consent that opened the socket.
 /// Matches the existing-profile grant absolute bound.
-pub const SHARED_SOCKET_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+pub const SHARED_SOCKET_ABSOLUTE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// One browser-level existing-profile socket and the grant generations that
 /// hold it. Chrome asks the person to approve every new browser-level
