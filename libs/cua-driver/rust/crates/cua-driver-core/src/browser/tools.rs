@@ -1972,6 +1972,7 @@ impl BrowserClickTool {
                         "properties": {
                             "name": { "type": "string", "description": "Its accessible name (visible text, aria-label, title or alt)." },
                             "href": { "type": "string", "description": "For a link: its exact resolved URL." },
+                            "still": { "type": "boolean", "description": "The page was still when it was read (watch: \"mark\" taken with that read). If its change count is still 0, the point is pressed even when the element's name is not recognised." },
                             "frame": {
                                 "type": "object",
                                 "description": "Its box, in the same units and origin as x/y. Lets a clickable that is no standard control (a card made clickable by a script) be recognised by its box and content.",

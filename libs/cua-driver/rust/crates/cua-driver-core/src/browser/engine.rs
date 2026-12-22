@@ -547,6 +547,11 @@ const CLICK_TARGET_JS: &str = r#"(x, y, want) => {
   };
   const hit = deepHit(x, y);
   if (hit && owner(hit)) return { status: "ok", hit: true, x, y };
+  // Not recognised by name, but nothing on the page has changed since the caller read it (the change mark's
+  // count, taken with that read): what is at the point is what was read there. A name is only a way to tell
+  // that a page has moved; on a still page it must not veto the press.
+  const watch = window[Symbol.for("jevdrive.watch")];
+  if (hit && want.still && watch && watch.changes === 0) return { status: "ok", hit: true, still: true, x, y };
   const vw = innerWidth, vh = innerHeight;
   const found = [];
   const roots = [document];
