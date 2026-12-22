@@ -39,7 +39,7 @@ use crate::session::register_scoped_fallible_session_end_hook;
 
 use super::binding::{
     cardinality_exact_candidate, correlate, correlate_with_native_windows,
-    diagnose_ambiguous_window, diagnose_correlation_loss, diagnose_unbound_window,
+    diagnose_ambiguous_window, diagnose_unbound_window,
     selected_tab_target_id, BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
@@ -94,6 +94,10 @@ pub struct BrowserEngine {
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
+    /// jevdrive fork: endpoints whose owner was proven when their socket opened, by pid. While that socket
+    /// stays open its other end cannot change, so it is not proven again (each proof runs `lsof`; upstream
+    /// repeated it before every click and every read of the tab list).
+    proven: Mutex<HashMap<i64, OwnedEndpoint>>,
     weak_self: Weak<Self>,
 }
 
@@ -591,11 +595,6 @@ pub(crate) struct ValidatedTab {
     pub conn: Arc<CdpConnection>,
     pub record: TargetRecord,
     pub tab: TabRecord,
-    /// Live native metadata from this mutation's revalidation, rather than
-    /// the bind-time geometry retained in `record`. Proven on every
-    /// revalidation; nothing reads it since the cursor visualization went.
-    #[allow(dead_code)]
-    pub native: NativeWindowInfo,
     /// Flattened CDP session id attached to the tab's target.
     pub cdp_session: String,
 }
@@ -1088,6 +1087,7 @@ impl BrowserEngine {
             protected_resource_ownership,
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
+            proven: Mutex::new(HashMap::new()),
             session_end_hook: Mutex::new(None),
             weak_self: weak_self.clone(),
         });
@@ -1601,6 +1601,12 @@ impl BrowserEngine {
 
     /// Discover + ownership-check the endpoint for `pid`.
     pub(crate) async fn owned_endpoint(&self, pid: i64) -> Result<OwnedEndpoint, BrowserRefusal> {
+        let proven = self.proven.lock().unwrap().get(&pid).cloned();
+        if let Some(endpoint) = proven {
+            if self.pool.socket_is_open(&endpoint.ws_url).await {
+                return Ok(endpoint);
+            }
+        }
         let endpoint = self
             .platform
             .discover_owned_endpoint(pid)
@@ -1624,6 +1630,7 @@ impl BrowserEngine {
                 ),
             ));
         }
+        self.proven.lock().unwrap().insert(pid, endpoint.clone());
         Ok(endpoint)
     }
 
@@ -1664,6 +1671,12 @@ impl BrowserEngine {
         transport_session: Option<&str>,
         grant: &ExistingProfileGrant,
     ) -> Result<OwnedEndpoint, BrowserRefusal> {
+        let proven = self.proven.lock().unwrap().get(&grant.pid).cloned();
+        if let Some(endpoint) = proven.filter(|e| e.ws_url == grant.endpoint_ws_url) {
+            if self.pool.existing_socket_is_live(&endpoint.ws_url).await {
+                return Ok(endpoint);
+            }
+        }
         match self
             .existing_profile_endpoint(grant.pid, &grant.endpoint_ws_url)
             .await
@@ -1671,6 +1684,10 @@ impl BrowserEngine {
             Err(refusal) if endpoint_lost(&refusal) => Err(self
                 .enter_needs_setup(session, transport_session, grant, refusal)
                 .await),
+            Ok(endpoint) => {
+                self.proven.lock().unwrap().insert(grant.pid, endpoint.clone());
+                Ok(endpoint)
+            }
             result => result,
         }
     }
@@ -1695,98 +1712,54 @@ impl BrowserEngine {
                 )
             })?;
 
-        let mut out = Vec::new();
-        for info in infos {
+        let mut pages = Vec::new();
+        for info in &infos {
             if info.get("type").and_then(Value::as_str) != Some("page") {
                 continue;
             }
-            let url = info
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let field = |name: &str| info.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
+            let (url, title, target_id) = (field("url"), field("title"), field("targetId"));
             if url.starts_with("devtools://") {
                 continue;
             }
-            let target_id = info
-                .get("targetId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    refuse(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "Target.getTargets returned a page without targetId",
-                    )
-                })?;
-            let title = info
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-
-            let window_geometry = match conn
-                .call(
-                    None,
-                    "Browser.getWindowForTarget",
-                    json!({ "targetId": target_id }),
-                )
-                .await
-            {
+            if target_id.is_empty() {
+                return Err(refuse(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    "Target.getTargets returned a page without targetId",
+                ));
+            }
+            pages.push((target_id, title, url));
+        }
+        // Asked of every tab at once (upstream: two questions per tab, one after the other).
+        let windows = futures_util::future::join_all(pages.iter().map(|(id, _, _)| {
+            conn.call(None, "Browser.getWindowForTarget", json!({ "targetId": id }))
+        }))
+        .await;
+        let mut out = Vec::new();
+        for ((target_id, title, url), window) in pages.into_iter().zip(windows) {
+            let window_geometry = match window {
                 Ok(win) => {
-                    let window_id =
-                        win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
+                    let number = |at: &str| {
+                        win.pointer(at).and_then(Value::as_f64).ok_or_else(|| {
                             refuse(
                                 BrowserRefusalCode::BrowserRouteUnavailable,
-                                "Browser.getWindowForTarget returned no windowId",
-                            )
-                        })?;
-                    let bounds_v = conn
-                        .call(
-                            None,
-                            "Browser.getWindowBounds",
-                            json!({ "windowId": window_id }),
-                        )
-                        .await
-                        .map_err(|error| {
-                            route_err(
-                                "Browser.getWindowBounds failed while proving the native window",
-                                error,
-                            )
-                        })?;
-                    let b = bounds_v.get("bounds").ok_or_else(|| {
-                        refuse(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            "Browser.getWindowBounds returned no bounds object",
-                        )
-                    })?;
-                    let number = |field: &str| {
-                        b.get(field).and_then(Value::as_f64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("Browser.getWindowBounds returned no numeric {field}"),
+                                format!("Browser.getWindowForTarget returned no {at}"),
                             )
                         })
                     };
                     Some((
-                        window_id,
+                        number("/windowId")? as i64,
                         Rect::new(
-                            number("left")?,
-                            number("top")?,
-                            number("width")?,
-                            number("height")?,
+                            number("/bounds/left")?,
+                            number("/bounds/top")?,
+                            number("/bounds/width")?,
+                            number("/bounds/height")?,
                         ),
                     ))
                 }
-                // Electron's browser endpoint can omit this Browser-domain
-                // method entirely. Retain only that explicit unsupported
-                // shape; every transient/vanished-target error fails the
-                // whole proof rather than shrinking it to a false unique set.
+                // Electron can omit this Browser-domain method. Only that explicit unsupported shape is kept.
                 Err(error) if is_method_unsupported(&error) => None,
-                // A page target Chromium cannot map to any browser window (an
-                // extension side panel, an offscreen document) can never be the
-                // tab of the requested native window, so it is skipped: it enters
-                // neither the geometry correlation nor the title tie-break. Every
-                // other error still fails the whole proof.
+                // A page in no browser window (a side panel, an offscreen document) is not a tab.
                 Err(error) if is_window_not_found(&error) => continue,
                 Err(error) => {
                     return Err(route_err(
@@ -2363,162 +2336,18 @@ impl BrowserEngine {
             None
         };
 
-        match record.endpoint_access_class {
-            EndpointAccessClass::DriverOwned => {
-                let lifecycle_is_live = self
-                    .is_driver_owned_pid_for_session(session, record.pid)
-                    .await
-                    || match record.transport_session.as_deref() {
-                        Some(owner) => {
-                            self.is_driver_owned_pid_for_session(owner, record.pid)
-                                .await
-                        }
-                        None => false,
-                    };
-                if !lifecycle_is_live {
-                    return Err(refuse(
-                        BrowserRefusalCode::BrowserConsentRequired,
-                        "the driver-owned browser lifecycle ended; prepare and bind it again",
-                    ));
-                }
-            }
-            EndpointAccessClass::ExistingProfileApproved => {
-                if record.generation == 0 {
-                    return Err(refuse(
-                        BrowserRefusalCode::BrowserBindingStale,
-                        "the approved existing-profile binding has no live connection generation",
-                    ));
-                }
-            }
-            EndpointAccessClass::EmbeddedApplication => {
-                let classification = self.platform.classify_browser(record.pid).await?;
-                if classification.process_role != BrowserProcessRole::EmbeddedApplication {
-                    return Err(refuse(
-                        BrowserRefusalCode::BrowserBindingStale,
-                        "the process is no longer proven to be the approved embedded browser host",
-                    ));
-                }
-            }
-            EndpointAccessClass::ExternalConsumerBrowser => {
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserConsentRequired,
-                    "a standalone consumer browser cannot use the generation-zero endpoint route",
-                ));
-            }
-        }
-
-        // 1. Process fingerprint — pid reuse / restart detection.
-        let fp_now = self.platform.process_fingerprint(record.pid).await?;
-        if !record.fingerprint.matches(&fp_now) {
+        // jevdrive fork: the open connection this tab was bound on, and the tab's exact target on it, are the
+        // proof. Input goes to that target wherever its window is. Upstream proved the process, the native
+        // window, the endpoint's owner (`lsof`) and every tab's window again before each action, and refused
+        // when the window had been moved or resized. A closed browser or tab fails at the attach below.
+        if record.endpoint_access_class == EndpointAccessClass::ExternalConsumerBrowser {
             return Err(refuse(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!(
-                    "process fingerprint for pid {} changed since binding — the browser \
-                     restarted or the pid was reused",
-                    record.pid
-                ),
+                BrowserRefusalCode::BrowserConsentRequired,
+                "a standalone consumer browser cannot use the generation-zero endpoint route",
             ));
         }
-
-        // 2. Native window still exists and is still owned by the pid.
-        let native = self
-            .native_window_checked(record.pid, record.window_id)
-            .await?;
-
-        // 3. Endpoint still owned and unchanged.
-        let endpoint = if let Some(grant) = &grant {
-            self.approved_existing_profile_endpoint(
-                session,
-                record.transport_session.as_deref(),
-                grant,
-            )
-            .await?
-        } else {
-            self.owned_endpoint(record.pid).await?
-        };
-        if endpoint.ws_url != record.ws_url {
-            return Err(refuse(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the owned DevTools endpoint changed since binding — re-run \
-                 get_browser_state",
-            ));
-        }
-        if endpoint.transport != record.endpoint_transport {
-            return Err(refuse(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the DevTools endpoint transport changed since binding; prepare and bind again",
-            ));
-        }
-
-        // 4. CDP target still a page in the bound CDP window, with either
-        //    matching geometry or the same singleton cardinality proof.
+        let _ = grant;
         let conn = self.connection_for_record(session, &record).await?;
-        let candidates = self.window_candidates(&conn).await?;
-        let live = candidates
-            .iter()
-            .find(|c| c.cdp_target_id == tab.cdp_target_id)
-            .ok_or_else(|| {
-                refuse(
-                    BrowserRefusalCode::BrowserTabNotFound,
-                    format!("tab {tab_id} no longer has a live CDP page target"),
-                )
-            })?;
-        if let Some(bound_window_id) = record.cdp_window_id {
-            if live.cdp_window_id != Some(bound_window_id) {
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "the tab moved to a different browser window since binding",
-                ));
-            }
-            let geometry_matches = live
-                .bounds
-                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, BOUNDS_TOLERANCE_PX));
-            let correlation_still_exact = if geometry_matches {
-                true
-            } else {
-                let only_native_window = self
-                    .platform
-                    .is_only_exact_native_window(record.pid, record.window_id)
-                    .await?;
-                cardinality_exact_candidate(&native.title, &candidates, only_native_window)
-                    .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
-            };
-            if !correlation_still_exact {
-                let loss = diagnose_correlation_loss(
-                    &native,
-                    Some(bound_window_id),
-                    live.bounds,
-                    &candidates,
-                    BOUNDS_TOLERANCE_PX,
-                );
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!(
-                        "CDP window no longer has an exact geometry or singleton-cardinality \
-                         correlation with the native window — refusing to mutate it: {}",
-                        loss.hint
-                    ),
-                )
-                .with_detail(json!({
-                    "cause": loss.cause,
-                    "native_bounds": native.bounds,
-                    "browser_window_bounds": live.bounds,
-                })));
-            }
-        } else if candidates.len() != 1
-            || live.cdp_window_id.is_some()
-            || self
-                .platform
-                .is_only_exact_native_window(record.pid, record.window_id)
-                .await?
-                != Some(true)
-        {
-            return Err(refuse(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the embedded browser is no longer provably single-page and single-window",
-            ));
-        }
-
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let dispatch_context = crate::tool::current_dispatch_authorization_context();
         if dispatch_context
@@ -2547,7 +2376,6 @@ impl BrowserEngine {
             conn,
             record,
             tab,
-            native,
             cdp_session,
         })
     }

@@ -2366,22 +2366,17 @@ impl BrowserClickTool {
         let before: Option<DomClickRead> = None;
         let ref_targeted = backend_node_id.is_some();
 
-        if let Err(error) = conn
-            .call(
-                Some(cdp),
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            )
-            .await
-        {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                format!(
-                    "the target tab could not enter CDP focus emulation for trusted input: {error}"
-                ),
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let emulated = match focus_for_input(conn, cdp).await {
+            Ok(emulated) => emulated,
+            Err(error) => {
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserInputTrustUnavailable,
+                    format!(
+                        "the target tab could not enter CDP focus emulation for trusted input: {error}"
+                    ),
+                ))
+            }
+        };
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
@@ -2421,32 +2416,32 @@ impl BrowserClickTool {
 
         let mut delivery_error = None;
         let mut opened = None;
-        for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
-            let press = conn.call(
-                Some(cdp),
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": event_type,
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": click_count,
-                }),
-            );
-            match call_until_dialog(conn, cdp_target_id, press).await {
+        // Sent together, in order: waiting for the press to be answered before releasing only adds a frame.
+        // The release goes out even when the press opened a dialog, so no button stays held.
+        let event = |kind: &str| {
+            call_until_dialog(
+                conn,
+                cdp_target_id,
+                conn.call(
+                    Some(cdp),
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                ),
+            )
+        };
+        let (press, release) = tokio::join!(biased; event("mousePressed"), event("mouseReleased"));
+        for reply in [press, release] {
+            match reply {
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    delivery_error = Some(error);
-                    break;
-                }
-                // Still send the release after a mousedown dialog, so the
-                // page is not left with the button held.
+                Ok(Err(error)) => delivery_error = delivery_error.or(Some(error)),
                 Err(open) => opened = Some(open),
             }
         }
         let opened = opened.or_else(|| conn.dialog_state(cdp_target_id));
         let unfocus = json!({ "enabled": false });
-        let cleanup_error = if opened.is_some() {
+        let cleanup_error = if !emulated {
+            None
+        } else if opened.is_some() {
             // The blocked renderer applies this once the dialog closes, and
             // only then replies, so send it without waiting for the reply.
             let _ = conn
@@ -2875,6 +2870,33 @@ async fn select_all_in_element(
 
 /// Establish Chromium's trusted-input focus state for an inactive tab.
 ///
+/// jevdrive fork: make the page take input as if focused, only when it isn't. In front it is, and turning
+/// emulation on and off around every action there sent the page needless focus changes and cost two waits.
+/// `true`: emulation was turned on and must be turned off after. The next command on this page runs after the
+/// focus change is applied, so there is nothing to sleep for.
+async fn focus_for_input(conn: &CdpConnection, cdp: &str) -> anyhow::Result<bool> {
+    let focused = conn
+        .call(
+            Some(cdp),
+            "Runtime.evaluate",
+            json!({ "expression": "document.hasFocus()", "returnByValue": true }),
+        )
+        .await
+        .ok()
+        .and_then(|reply| reply.pointer("/result/value").and_then(Value::as_bool))
+        == Some(true);
+    if focused {
+        return Ok(false);
+    }
+    conn.call(
+        Some(cdp),
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Selection alone is not durable in a fully occluded window: without focus
 /// emulation Chromium can accept `Input.insertText` while discarding the
 /// selection, silently turning replacement back into append.
@@ -2884,13 +2906,9 @@ async fn enter_focus_emulation(
     backend_node_id: i64,
     object_id: &str,
 ) -> Result<(), String> {
-    conn.call(
-        Some(cdp),
-        "Emulation.setFocusEmulationEnabled",
-        json!({ "enabled": true }),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let emulated = focus_for_input(conn, cdp)
+        .await
+        .map_err(|error| error.to_string())?;
 
     let mut focus_error = None;
     for _ in 0..20 {
@@ -2920,6 +2938,9 @@ async fn enter_focus_emulation(
             ready,
             Ok(ref value) if value["result"]["value"].as_bool() == Some(true)
         ) {
+            if !emulated {
+                return Ok(());
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             if let Err(error) = conn
                 .call(

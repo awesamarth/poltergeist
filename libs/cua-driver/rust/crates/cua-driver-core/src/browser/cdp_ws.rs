@@ -953,6 +953,12 @@ impl CdpPool {
         }
     }
 
+    /// Whether any socket for `ws_url` is open.
+    pub async fn socket_is_open(&self, ws_url: &str) -> bool {
+        let conns = self.inner.conns.lock().await;
+        conns.get(ws_url).is_some_and(|entry| !entry.conn.is_closed())
+    }
+
     /// Whether a grant-owned socket for `ws_url` is open and within its
     /// absolute bound.
     pub async fn existing_socket_is_live(&self, ws_url: &str) -> bool {
