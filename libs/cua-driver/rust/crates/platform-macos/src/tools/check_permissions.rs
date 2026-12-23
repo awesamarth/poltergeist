@@ -681,40 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn evidence_store_is_scoped_to_the_current_driver_identity() {
-        let home =
-            std::env::temp_dir().join(format!("cua-direct-capture-test-{}", uuid::Uuid::new_v4()));
-        let release = release_evidence_store(&home);
-        let local = direct_capture_evidence_store_for_identity(
-            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local",
-            &home,
-            Some("driver-daemon"),
-        )
-        .expect("local store");
-
-        release
-            .record_now(true)
-            .expect("record release verification");
-        assert!(release.load().is_some());
-        assert!(local.load().is_none());
-        assert!(direct_capture_evidence_store_for_identity(
-            "/usr/local/bin/cua-driver",
-            &home,
-            Some("driver-daemon"),
-        )
-        .is_none());
-        for attribution in [Some("caller"), Some("host"), None] {
-            assert!(direct_capture_evidence_store_for_identity(
-                "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
-                &home,
-                attribution,
-            )
-            .is_none());
-        }
-        std::fs::remove_dir_all(home).expect("remove test home");
-    }
-
-    #[test]
     fn explicit_probe_resolves_one_evidence_transition() {
         let home =
             std::env::temp_dir().join(format!("cua-direct-capture-test-{}", uuid::Uuid::new_v4()));

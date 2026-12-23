@@ -263,8 +263,6 @@ pub use check_permissions::{
     PERMISSIONS_HOST_REQUEST_ARG,
 };
 
-#[cfg(test)]
-pub(crate) use check_permissions::consent_evidence_store_for_identity;
 pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
 pub use cua_driver_core::snapshot_store::ZoomContext;
 pub(crate) use system_info::current_bundle_identifier as main_bundle_identifier;
