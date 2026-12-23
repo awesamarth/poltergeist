@@ -204,6 +204,13 @@ impl AxWindowId {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn nested_sheet(own: u32, enclosing: u32, root: u32) -> Self {
+        let mut id = Self::sheet(own, root);
+        id.enclosing_sheets[0] = enclosing;
+        id
+    }
+
     /// Whether a request addressed to `window_id` covers this window.
     pub fn is(self, window_id: u32) -> bool {
         self.own == window_id
