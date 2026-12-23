@@ -3015,6 +3015,10 @@ impl BrowserTypeTool {
                         },
                         "required": ["x", "y"]
                     },
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Press Enter as a real key after the text, in single-line and multi-line fields alike. Not pressed when the field doesn't show the text."
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["insert_text", "keystrokes"],
@@ -3210,7 +3214,10 @@ impl BrowserTypeTool {
         // and submit. `Input.insertText` silently drops it there, and no key
         // event fires, so split it off and press a real Enter afterwards.
         // Multiline fields keep the newline as content.
+        // jevdrive fork: `submit` presses Enter after the text in any field (a chat's textarea sends on Enter).
+        let submit = args.bool_or("submit", false);
         let (text, submit_enter) = match text.strip_suffix('\n') {
+            _ if submit => (text, true),
             Some(rest) => {
                 let single_line = conn
                     .call(
