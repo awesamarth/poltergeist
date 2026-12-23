@@ -45,7 +45,9 @@ fn def() -> &'static ToolDef {
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "running_only": { "type": "boolean", "description": "Only running apps, without scanning the disk for installed ones: a few ms. Enough to know which app is in front." }
+            },
             "additionalProperties": false
         }),
         read_only: true,
@@ -61,8 +63,16 @@ impl Tool for ListAppsTool {
         def()
     }
 
-    async fn invoke(&self, _args: Value) -> ToolResult {
-        let apps = tokio::task::spawn_blocking(crate::apps::list_all_apps)
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let running_only = args.get("running_only").and_then(Value::as_bool) == Some(true);
+        let list = move || {
+            if running_only {
+                crate::apps::list_running_apps()
+            } else {
+                crate::apps::list_all_apps()
+            }
+        };
+        let apps = tokio::task::spawn_blocking(list)
             .await
             .unwrap_or_default();
         let text = crate::apps::format_app_list(&apps);
