@@ -816,6 +816,10 @@ const DRAG_MAX_POINTS: usize = 400;
 /// Whether typed text has a text box to go to. Without one the page would take the letters as shortcuts.
 const TEXT_BOX_FOCUSED: &str = "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (e.isContentEditable || /^(TEXTAREA|IFRAME)$/.test(e.tagName) || (e.tagName === 'INPUT' && !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(e.type))); })()";
 
+/// A color or tool button pressed on the way keeps the keyboard focus, and Excalidraw then ignores its shortcuts
+/// ("make it red", then "add a box": the box's key was lost). A text box or the canvas itself keeps the focus.
+const RELEASE_CONTROL: &str = "(() => { const e = document.activeElement; if (e && e.matches('button,a[href],select,summary,[role=button],[role=radio],[role=checkbox],[role=tab],[role=menuitem],input[type=button],input[type=checkbox],input[type=color],input[type=radio],input[type=range]')) e.blur(); })()";
+
 /// Resolves once the page has rendered what the last step changed. A drag sent right after a tool key reached
 /// Excalidraw before the tool had switched, and drew nothing. The timer is for a tab that renders no frames.
 const NEXT_RENDER: &str = "new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 150); })";
@@ -917,6 +921,12 @@ async fn draw_step(conn: &CdpConnection, cdp: &str, step: &DrawStep) -> anyhow::
     };
     match step {
         DrawStep::Key(key) => {
+            conn.call(
+                Some(cdp),
+                "Runtime.evaluate",
+                json!({ "expression": RELEASE_CONTROL }),
+            )
+            .await?;
             for kind in ["keyDown", "keyUp"] {
                 let mut event = key.clone();
                 event["type"] = json!(kind);
