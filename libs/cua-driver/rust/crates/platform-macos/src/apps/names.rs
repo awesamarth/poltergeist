@@ -97,11 +97,11 @@ fn scan(roots: &[PathBuf]) -> Vec<Bundle> {
     paths.into_iter().map(load_bundle).collect()
 }
 
-fn is_app(path: &Path) -> bool {
+pub(super) fn is_app(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "app")
 }
 
-fn sorted_dirs(folder: &Path) -> Vec<PathBuf> {
+pub(super) fn sorted_dirs(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };

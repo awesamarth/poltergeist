@@ -926,26 +926,49 @@ fn scan_installed_apps_cached() -> Vec<AppInfo> {
 }
 
 fn scan_installed_apps() -> Vec<AppInfo> {
-    let mut result = Vec::new();
-    for dir in installed_scan_roots() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("app") {
-                continue;
-            }
-            let plist_path = path.join("Contents/Info.plist");
-            if let Some(mut info) = read_app_plist(&plist_path) {
-                info.launch_path = path.to_str().map(str::to_owned);
-                info.kind = Some("desktop".to_owned());
-                info.last_used = fs_last_used(&path);
-                result.push(info);
+    scan_installed_apps_in(&installed_scan_roots())
+}
+
+/// The apps in each root, then those one folder down (`DaVinci Resolve/DaVinci
+/// Resolve.app`), as [`names::find`] looks them up. An app one folder down is
+/// left out when its bundle id was already found: updaters leave old copies
+/// in folders of their own.
+fn scan_installed_apps_in(roots: &[String]) -> Vec<AppInfo> {
+    let (mut result, mut nested) = (Vec::new(), Vec::new());
+    for root in roots {
+        for path in names::sorted_dirs(std::path::Path::new(root)) {
+            if names::is_app(&path) {
+                result.extend(installed_app(&path));
+            } else {
+                nested.extend(
+                    names::sorted_dirs(&path)
+                        .into_iter()
+                        .filter(|app| names::is_app(app)),
+                );
             }
         }
     }
+    let mut seen: std::collections::HashSet<String> = result
+        .iter()
+        .filter_map(|app: &AppInfo| app.bundle_id.clone())
+        .collect();
+    for path in nested {
+        let Some(app) = installed_app(&path) else {
+            continue;
+        };
+        if app.bundle_id.clone().is_none_or(|id| seen.insert(id)) {
+            result.push(app);
+        }
+    }
     result
+}
+
+fn installed_app(path: &std::path::Path) -> Option<AppInfo> {
+    let mut info = read_app_plist(&path.join("Contents/Info.plist"))?;
+    info.launch_path = path.to_str().map(str::to_owned);
+    info.kind = Some("desktop".to_owned());
+    info.last_used = fs_last_used(path);
+    Some(info)
 }
 
 /// Read the bundle's filesystem `mtime` and serialize as RFC3339.
@@ -1542,6 +1565,37 @@ mod tests {
         assert_eq!(
             merged[0].launch_path.as_deref(),
             Some("/Applications/CuaDriver.app")
+        );
+    }
+
+    #[test]
+    fn installed_scan_finds_apps_one_folder_down_but_not_updater_leftovers() {
+        let root = tempfile::tempdir().unwrap();
+        for (path, id) in [
+            ("WhatsApp.app", "net.whatsapp"),
+            ("(Saved By Sparkle)/WhatsApp.app", "net.whatsapp"),
+            ("DaVinci Resolve/DaVinci Resolve.app", "com.resolve"),
+            ("DaVinci Resolve/Deeper/Too Deep.app", "com.deep"),
+        ] {
+            let contents = root.path().join(path).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(
+                contents.join("Info.plist"),
+                format!("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"),
+            )
+            .unwrap();
+        }
+        let root_path = root.path().to_str().unwrap().to_owned();
+        let found: Vec<_> = super::scan_installed_apps_in(&[root_path.clone()])
+            .into_iter()
+            .map(|app| app.launch_path.unwrap())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                format!("{root_path}/WhatsApp.app"),
+                format!("{root_path}/DaVinci Resolve/DaVinci Resolve.app"),
+            ]
         );
     }
 
