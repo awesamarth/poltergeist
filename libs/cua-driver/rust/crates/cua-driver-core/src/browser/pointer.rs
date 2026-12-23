@@ -306,7 +306,7 @@ impl BrowserPointerTool {
                         "target_id": { "type": "string", "description": "Opaque target id minted by get_browser_state." },
                         "tab_id": { "type": "string", "description": "Opaque tab id minted by get_browser_state." },
                         "session": required_session_schema(),
-                        "action": { "type": "string", "enum": ["hover", "right_click", "double_click", "scroll", "drag", "reveal_link"], "description": "Pointer action. scroll needs delta_x or delta_y; drag needs destination_ref or to_x/to_y; reveal_link needs name and href instead of a ref or coordinates." },
+                        "action": { "type": "string", "enum": ["hover", "right_click", "double_click", "scroll", "drag", "reveal_link", "draw"], "description": "Pointer action. scroll needs delta_x or delta_y; drag needs destination_ref or to_x/to_y; reveal_link needs name and href instead of a ref or coordinates." },
                         "name": { "type": "string", "minLength": 1, "description": "Required for reveal_link: exact link name from get_browser_state with links:true." },
                         "href": { "type": "string", "minLength": 1, "description": "Required for reveal_link: exact resolved link URL from get_browser_state with links:true." },
                         "input_route": { "type": "string", "enum": ["trusted", "dom_event"], "default": "trusted", "description": "trusted sends CDP Input events; dom_event synthesizes DOM events in the page and requires ref." },
@@ -314,6 +314,7 @@ impl BrowserPointerTool {
                         "ref": { "type": "string", "description": "Origin page ref. Alternative to x/y." },
                         "x": { "type": "number", "description": "Origin viewport x in CSS pixels." },
                         "y": { "type": "number", "description": "Origin viewport y in CSS pixels." },
+                        "steps": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "object" }, "description": "draw: input for a canvas, in order, each step one of {\"key\":\"r\"} (a character, Escape, Enter, Backspace, Delete, Tab or an arrow key), {\"text\":\"...\"} (into the text box the page has focused; stops if none), {\"click\":[x,y]}, {\"double_click\":[x,y]}, {\"drag\":[[x,y],[x,y],...]}. Viewport CSS pixels." },
                         "destination_ref": { "type": "string", "description": "Drag destination page ref in the exact same frame." },
                         "to_x": { "type": "number", "description": "Drag destination viewport x in CSS pixels." },
                         "to_y": { "type": "number", "description": "Drag destination viewport y in CSS pixels." },
@@ -807,7 +808,232 @@ impl Tool for BrowserPointerTool {
     }
 }
 
+// jevdrive fork: drawing. A canvas (Excalidraw, Figma) has no elements to press: it takes a tool key, a
+// drag and typed text. One call per shape keeps them together, in this tab only, without the window in front.
+const DRAW_ACTION: &str = "draw";
+const DRAW_MAX_STEPS: usize = 200;
+const DRAG_MAX_POINTS: usize = 400;
+/// Whether typed text has a text box to go to. Without one the page would take the letters as shortcuts.
+const TEXT_BOX_FOCUSED: &str = "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (e.isContentEditable || /^(TEXTAREA|IFRAME)$/.test(e.tagName) || (e.tagName === 'INPUT' && !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(e.type))); })()";
+
+#[derive(Debug, PartialEq)]
+enum DrawStep {
+    Key(Value),
+    Text(String),
+    Click((f64, f64), u32),
+    Drag(Vec<(f64, f64)>),
+}
+
+fn draw_key(name: &str) -> Option<Value> {
+    let named = |key: &str, code: u32| json!({ "key": key, "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code });
+    Some(match name.to_ascii_lowercase().as_str() {
+        "escape" | "esc" => named("Escape", 27),
+        "enter" | "return" => named("Enter", 13),
+        "backspace" => named("Backspace", 8),
+        "delete" => named("Delete", 46),
+        "tab" => named("Tab", 9),
+        "arrowleft" => named("ArrowLeft", 37),
+        "arrowup" => named("ArrowUp", 38),
+        "arrowright" => named("ArrowRight", 39),
+        "arrowdown" => named("ArrowDown", 40),
+        _ => {
+            let mut chars = name.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
+            let upper = c.to_ascii_uppercase();
+            let code = match upper {
+                'A'..='Z' => format!("Key{upper}"),
+                '0'..='9' => format!("Digit{upper}"),
+                _ => String::new(),
+            };
+            let virtual_key = if code.is_empty() { 0 } else { upper as u32 };
+            json!({ "key": name, "code": code, "text": name, "unmodifiedText": name,
+                "windowsVirtualKeyCode": virtual_key, "nativeVirtualKeyCode": virtual_key })
+        }
+    })
+}
+
+/// Every step is checked before the first one is sent.
+fn parse_draw(args: &Value) -> Result<Vec<DrawStep>, String> {
+    let point = |value: &Value| match value.as_array().map(Vec::as_slice) {
+        Some([x, y]) => x
+            .as_f64()
+            .zip(y.as_f64())
+            .filter(|(x, y)| *x >= 0.0 && *y >= 0.0),
+        _ => None,
+    };
+    let steps = args["steps"]
+        .as_array()
+        .filter(|s| !s.is_empty() && s.len() <= DRAW_MAX_STEPS);
+    let steps = steps.ok_or(format!("draw needs 1 to {DRAW_MAX_STEPS} steps"))?;
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let bad = || {
+                format!(
+                    "step {index} is not a valid key, text, click, double_click or drag: {step}"
+                )
+            };
+            let (kind, value) = match step.as_object().map(|o| (o.len(), o.iter().next())) {
+                Some((1, Some(entry))) => entry,
+                _ => return Err(bad()),
+            };
+            match kind.as_str() {
+                "key" => value.as_str().and_then(draw_key).map(DrawStep::Key),
+                "text" => value
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| DrawStep::Text(t.to_owned())),
+                "click" => point(value).map(|p| DrawStep::Click(p, 1)),
+                "double_click" => point(value).map(|p| DrawStep::Click(p, 2)),
+                "drag" => value
+                    .as_array()
+                    .filter(|p| (2..=DRAG_MAX_POINTS).contains(&p.len()))
+                    .and_then(|p| p.iter().map(point).collect::<Option<Vec<_>>>())
+                    .map(DrawStep::Drag),
+                _ => None,
+            }
+            .ok_or_else(bad)
+        })
+        .collect()
+}
+
+async fn draw_step(conn: &CdpConnection, cdp: &str, step: &DrawStep) -> anyhow::Result<()> {
+    let mouse = |kind: &str, (x, y): (f64, f64), buttons: u32, count: u32| {
+        conn.call(
+            Some(cdp),
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": x, "y": y, "buttons": buttons, "clickCount": count,
+                "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" } }),
+        )
+    };
+    match step {
+        DrawStep::Key(key) => {
+            for kind in ["keyDown", "keyUp"] {
+                let mut event = key.clone();
+                event["type"] = json!(kind);
+                conn.call(Some(cdp), "Input.dispatchKeyEvent", event)
+                    .await?;
+            }
+        }
+        DrawStep::Text(text) => {
+            // The box a click opened appears on the page's next render.
+            let deadline = std::time::Instant::now() + Duration::from_millis(600);
+            loop {
+                let focused = conn
+                    .call(
+                        Some(cdp),
+                        "Runtime.evaluate",
+                        json!({ "expression": TEXT_BOX_FOCUSED, "returnByValue": true }),
+                    )
+                    .await?;
+                if focused["result"]["value"] == true {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    anyhow::bail!("no text box has the focus, so the text was not typed");
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            conn.call(Some(cdp), "Input.insertText", json!({ "text": text }))
+                .await?;
+        }
+        DrawStep::Click(at, times) => {
+            mouse("mouseMoved", *at, 0, 0).await?;
+            for count in 1..=*times {
+                mouse("mousePressed", *at, 1, count).await?;
+                mouse("mouseReleased", *at, 0, count).await?;
+            }
+        }
+        DrawStep::Drag(points) => {
+            let (first, last) = (points[0], points[points.len() - 1]);
+            mouse("mouseMoved", first, 0, 0).await?;
+            mouse("mousePressed", first, 1, 1).await?;
+            let mut moved = Ok(());
+            for pair in points.windows(2) {
+                // A straight drag still moves in steps: apps start a drag only after some movement.
+                let parts = if points.len() == 2 { 8 } else { 2 };
+                for part in 1..=parts {
+                    let t = f64::from(part) / f64::from(parts);
+                    let at = (
+                        pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                        pair[0].1 + (pair[1].1 - pair[0].1) * t,
+                    );
+                    if moved.is_ok() {
+                        moved = mouse("mouseMoved", at, 1, 0).await.map(|_| ());
+                    }
+                }
+            }
+            // Always let go, even when a move failed: a held button would drag whatever comes next.
+            mouse("mouseReleased", last, 0, 1).await?;
+            moved?;
+        }
+    }
+    Ok(())
+}
+
 impl BrowserPointerTool {
+    async fn draw(
+        &self,
+        args: &Value,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        action: BrowserAction,
+    ) -> Result<ToolResult, BrowserRefusal> {
+        let steps = match parse_draw(args) {
+            Ok(steps) => steps,
+            Err(error) => return Ok(ToolResult::error(error)),
+        };
+        let _mutation = self
+            .engine
+            .lock_mutation(session, target_id, tab_id)
+            .await?;
+        let validated = self
+            .engine
+            .revalidate_for_mutation(session, target_id, Some(tab_id))
+            .await?;
+        if let Some(refusal) = self.trusted_background_refusal(&validated) {
+            return Err(refusal);
+        }
+        let (conn, cdp) = (&validated.conn, validated.cdp_session.as_str());
+        let focus = |enabled: bool| {
+            conn.call(
+                Some(cdp),
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": enabled }),
+            )
+        };
+        focus(true).await.map_err(|error| {
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!("the target tab could not enter CDP focus emulation: {error}"),
+            )
+        })?;
+        let mut done = 0;
+        let mut failed = None;
+        for step in &steps {
+            if let Err(error) = draw_step(conn, cdp, step).await {
+                failed = Some(error);
+                break;
+            }
+            done += 1;
+        }
+        let _ = focus(false).await;
+        match failed {
+            None => Ok(ToolResult::text(format!("drew {done} step(s) in {tab_id}"))
+                .with_structured(json!({ "status": "ok", "steps_done": done }))
+                .with_action_record(delivered(action, ActualDelivery::Background))),
+            Some(error) => Err(BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputIncomplete,
+                format!("stopped at step {done} of {}: {error}", steps.len()),
+            )
+            .with_detail(json!({ "steps_done": done, "retryable": false }))),
+        }
+    }
+
     async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let target_id = match args.require_str("target_id") {
             Ok(value) => value,
@@ -821,6 +1047,11 @@ impl BrowserPointerTool {
             Ok(value) => value,
             Err(error) => return Ok(error),
         };
+        if args["action"] == DRAW_ACTION {
+            return self
+                .draw(&args, &session, &target_id, &tab_id, action)
+                .await;
+        }
         let request = match parse_request(&args) {
             Ok(value) => value,
             Err(error) => return Ok(ToolResult::error(error)),
@@ -1059,6 +1290,26 @@ mod tests {
                 crate::mcp_result::conforming_tool_result("browser_pointer", wire.clone()),
                 wire
             );
+        }
+    }
+
+    #[test]
+    fn draw_checks_every_step_before_sending_any() {
+        let ok = parse_draw(&json!({ "steps": [
+            { "key": "r" }, { "drag": [[1, 2], [3, 4]] }, { "double_click": [5, 6] }, { "text": "Hi" }, { "key": "Escape" }
+        ] }))
+        .unwrap();
+        assert_eq!(ok.len(), 5);
+        assert_eq!(ok[1], DrawStep::Drag(vec![(1.0, 2.0), (3.0, 4.0)]));
+        for bad in [
+            json!([]),
+            json!([{ "key": "r" }, { "drag": [[1, 2]] }]),
+            json!([{ "key": "F13" }]),
+            json!([{ "click": [-1, 2] }]),
+            json!([{ "click": [1, 2], "key": "r" }]),
+            json!([{ "text": "" }]),
+        ] {
+            assert!(parse_draw(&json!({ "steps": bad })).is_err(), "{bad}");
         }
     }
 
