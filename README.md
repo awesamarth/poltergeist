@@ -13,10 +13,19 @@ report Poltergeist problems to [jevdrive's issues](https://github.com/awesamarth
 - Apple Silicon macOS only, installed and updated by `jevdrive setup`.
 - Faster background clicks: a background press waits for the app to report itself active instead of a fixed
   80 ms (Calculator: ~113 ms to ~32 ms per click).
+- Faster browser clicks: the open connection and the tab's exact id are the proof, so nothing is proven again
+  before each action (median 69 ms to 15 ms on jevdrive's test tasks). Cua Driver re-checks the browser process,
+  the connection's owner and every tab's window each time, and refuses if the window was moved; its version is
+  the more cautious one.
+- Finds the tab you are looking at from the browser's own tab strip (Chromium 150+) instead of window titles.
+- Once you allow access to your browser, the connection stays until the browser or the driver quits, instead of
+  closing after 30 idle minutes and asking again.
 - Browser tools jevdrive uses: open and close exact tabs, list rendered links, reveal a link, a cheap page
   change mark, viewport-only page reads, clicks checked against the expected element.
 - `get_window_state` also reports the app's focused window and focused element role.
-- No telemetry, no update check, and no self-update, skill or extension downloads.
+- Much smaller: 32 tools and about 280,000 lines of Rust instead of 64 and 490,000. Gone are the Linux and
+  Windows drivers, telemetry, updates, skills, extensions, screen and activity recording, local vision models,
+  VNC, HTTP servers and cursor themes.
 - Its own app name and bundle id (`Poltergeist.app`, `com.awesamarth.poltergeist`), so it never replaces or
   shares permissions with a Cua Driver install.
 
