@@ -1437,10 +1437,9 @@ impl Tool for InvokeMenuTool {
             Ok(window_id) => window_id,
             Err(_) => return refusal("invoke_menu: window_id is out of range".into()),
         };
-        if !crate::windows::all_windows()
-            .iter()
-            .any(|window| window.pid == pid && window.window_id == window_id)
-        {
+        // On any layer: an app's front window can float above the normal one
+        // (DaVinci Resolve's Project Manager is on layer 4).
+        if crate::windows::describe_window(window_id).is_none_or(|window| window.pid != pid) {
             return refusal("invoke_menu: window_id does not belong to pid".into());
         }
 
