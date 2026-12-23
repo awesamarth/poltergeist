@@ -439,6 +439,9 @@ fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
         "actions": listed.node.actions.iter().map(|action| action.as_str()).collect::<Vec<_>>(),
         "frame": listed.node.frame.kind.as_str(),
         "visibility": listed.node.visibility.as_str(),
+        // jevdrive fork: position in the page. Refs are listed most-visible first, so without it two
+        // options with the same name ("True" under each question) can't be told apart.
+        "order": listed.node.document_order,
     })
 }
 
