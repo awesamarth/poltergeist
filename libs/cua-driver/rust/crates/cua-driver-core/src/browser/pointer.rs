@@ -816,6 +816,10 @@ const DRAG_MAX_POINTS: usize = 400;
 /// Whether typed text has a text box to go to. Without one the page would take the letters as shortcuts.
 const TEXT_BOX_FOCUSED: &str = "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (e.isContentEditable || /^(TEXTAREA|IFRAME)$/.test(e.tagName) || (e.tagName === 'INPUT' && !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(e.type))); })()";
 
+/// Resolves once the page has rendered what the last step changed. A drag sent right after a tool key reached
+/// Excalidraw before the tool had switched, and drew nothing. The timer is for a tab that renders no frames.
+const NEXT_RENDER: &str = "new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 150); })";
+
 #[derive(Debug, PartialEq)]
 enum DrawStep {
     Key(Value),
@@ -906,6 +910,8 @@ async fn draw_step(conn: &CdpConnection, cdp: &str, step: &DrawStep) -> anyhow::
             Some(cdp),
             "Input.dispatchMouseEvent",
             json!({ "type": kind, "x": x, "y": y, "buttons": buttons, "clickCount": count,
+                // A mouse's pressure while pressed: pen tools read it for the line's width.
+                "force": if buttons == 0 { 0.0 } else { 0.5 },
                 "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" } }),
         )
     };
@@ -1019,6 +1025,14 @@ impl BrowserPointerTool {
                 failed = Some(error);
                 break;
             }
+            // Best effort: a step that navigated has no page left to wait for.
+            let _ = conn
+                .call(
+                    Some(cdp),
+                    "Runtime.evaluate",
+                    json!({ "expression": NEXT_RENDER, "awaitPromise": true }),
+                )
+                .await;
             done += 1;
         }
         let _ = focus(false).await;
