@@ -280,7 +280,7 @@ fn ax_double_click(
                 .map(|now| (now, before))
         }) {
             return Ok(format!(
-                "AXOpen performed on element [{idx}]; the element no longer exists and the \
+                "AXOpen performed on element [{idx}]; the \
                  window title is now \"{now}\" (was \"{before}\"), although the app returned \
                  AX error {err}. Take a fresh snapshot before acting again."
             ));

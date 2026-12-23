@@ -461,14 +461,12 @@ fn toggle_press_shows(role: &str, before: &str, now: &str) -> bool {
     now != before && (role != "AXRadioButton" || now == "1")
 }
 
-/// Finder's AXOpen on a folder icon navigates the window, destroying the icon,
-/// and returns -25205 although it ran. Count that error only when, before
-/// `timeout`, the element no longer exists and the window title moved away
-/// from `before`; return the new title.
+/// Finder's AXOpen opens the folder and still returns -25205. Count that error when, before `timeout`, the
+/// window's title moved away from `before`; return the new title. (Upstream also waited for the element to
+/// be destroyed: true of an icon, never of a sidebar item, which cost the whole timeout and an error.)
 fn replaced_element_title(
     err: crate::ax::bindings::AXError,
     before: &str,
-    mut element_gone: impl FnMut() -> bool,
     mut window_title: impl FnMut() -> Option<String>,
     timeout: std::time::Duration,
     poll: std::time::Duration,
@@ -478,10 +476,8 @@ fn replaced_element_title(
     }
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if element_gone() {
-            if let Some(now) = window_title().filter(|now| now != before) {
-                return Some(now);
-            }
+        if let Some(now) = window_title().filter(|now| now != before) {
+            return Some(now);
         }
         std::thread::sleep(poll.min(deadline.saturating_duration_since(std::time::Instant::now())));
     }
@@ -518,10 +514,9 @@ pub(super) unsafe fn replaced_by_open(
     let now = replaced_element_title(
         err,
         before,
-        || crate::ax::bindings::element_destroyed(element),
         || copy_string_attr(window, "AXTitle"),
         std::time::Duration::from_millis(800),
-        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(15),
     );
     let _ = AXUIElementSetMessagingTimeout(element, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
     now
@@ -2846,8 +2841,8 @@ fn perform_ax_click(
         }) {
             return Ok(AxClickOutcome {
                 summary: format!(
-                    "✅ Performed AXOpen on [{idx}] {role} \"{title}\"; the element no longer \
-                     exists and the window title is now \"{now}\" (was \"{before}\"), although \
+                    "✅ Performed AXOpen on [{idx}] {role} \"{title}\"; the \
+                     window title is now \"{now}\" (was \"{before}\"), although \
                      the app returned AX error {err}. Take a fresh snapshot before acting again."
                 ),
                 needs_webkit_delay: false,
@@ -3698,53 +3693,24 @@ mod tests {
         assert!(!toggle_press_shows("AXRadioButton", "1", "1"));
     }
 
-    /// Finder's AXOpen on a folder: -25205, the icon is destroyed and the
-    /// window title moves to the folder. Anything less keeps the error.
+    /// Finder's AXOpen on a folder returns -25205 and the window title moves to the folder.
     #[test]
-    fn an_erroring_open_counts_only_when_its_element_is_gone_and_the_window_changed() {
-        use crate::ax::bindings::{
-            kAXErrorAttributeUnsupported, kAXErrorFailure, kAXErrorInvalidUIElement,
-            kAXErrorSuccess,
-        };
+    fn an_erroring_open_counts_when_the_window_moved_to_another_title() {
+        use crate::ax::bindings::{kAXErrorAttributeUnsupported, kAXErrorFailure, kAXErrorSuccess};
         let ms = std::time::Duration::from_millis;
-        let run = |err, gone_after: usize, after: &str, timeout| {
-            let mut reads = 0;
-            replaced_element_title(
-                err,
-                "findme",
-                || {
-                    reads += 1;
-                    reads > gone_after
-                },
-                || Some(after.to_string()),
-                timeout,
-                ms(1),
-            )
+        let mut reads = 0;
+        let mut title = || {
+            reads += 1;
+            Some(if reads > 3 { "old" } else { "findme" }.to_owned())
         };
         assert_eq!(
-            run(kAXErrorAttributeUnsupported, 3, "old", ms(5_000)),
-            Some("old".to_string())
+            replaced_element_title(kAXErrorAttributeUnsupported, "findme", &mut title, ms(5_000), ms(1)),
+            Some("old".to_owned())
         );
-        // The element is still there: a real failure.
-        assert_eq!(
-            run(kAXErrorAttributeUnsupported, usize::MAX, "old", ms(30)),
-            None
-        );
-        // Gone, but the window did not change.
-        assert_eq!(run(kAXErrorAttributeUnsupported, 0, "findme", ms(30)), None);
-        // Other errors, including a stale handle's, are never reinterpreted.
-        for err in [kAXErrorInvalidUIElement, kAXErrorFailure, kAXErrorSuccess] {
-            assert_eq!(
-                replaced_element_title(
-                    err,
-                    "findme",
-                    || panic!("probed after {err}"),
-                    || panic!("probed after {err}"),
-                    ms(30),
-                    ms(1),
-                ),
-                None
-            );
+        let same = || Some("findme".to_owned());
+        assert_eq!(replaced_element_title(kAXErrorAttributeUnsupported, "findme", same, ms(30), ms(1)), None);
+        for err in [kAXErrorFailure, kAXErrorSuccess] {
+            assert_eq!(replaced_element_title(err, "findme", || panic!("probed after {err}"), ms(30), ms(1)), None);
         }
     }
 
