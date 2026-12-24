@@ -833,6 +833,18 @@ enum DrawStep {
 }
 
 fn draw_key(name: &str) -> Option<Value> {
+    // A page shortcut with Command ("cmd+a"): a letter that types nothing.
+    if let Some(letter) = name.to_ascii_lowercase().strip_prefix("cmd+") {
+        if !matches!(letter.as_bytes(), [b'a'..=b'z']) {
+            return None;
+        }
+        let mut key = draw_key(letter)?;
+        let fields = key.as_object_mut()?;
+        fields.remove("text");
+        fields.remove("unmodifiedText");
+        fields.insert("modifiers".into(), json!(4));
+        return Some(key);
+    }
     let named = |key: &str, code: u32| json!({ "key": key, "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code });
     Some(match name.to_ascii_lowercase().as_str() {
         "escape" | "esc" => named("Escape", 27),
@@ -1300,11 +1312,17 @@ mod tests {
         ] }))
         .unwrap();
         assert_eq!(ok.len(), 5);
+        let all = draw_key("cmd+a").unwrap();
+        assert_eq!(
+            (&all["key"], &all["modifiers"], all.get("text")),
+            (&json!("a"), &json!(4), None)
+        );
         assert_eq!(ok[1], DrawStep::Drag(vec![(1.0, 2.0), (3.0, 4.0)]));
         for bad in [
             json!([]),
             json!([{ "key": "r" }, { "drag": [[1, 2]] }]),
             json!([{ "key": "F13" }]),
+            json!([{ "key": "cmd+enter" }]),
             json!([{ "click": [-1, 2] }]),
             json!([{ "click": [1, 2], "key": "r" }]),
             json!([{ "text": "" }]),
