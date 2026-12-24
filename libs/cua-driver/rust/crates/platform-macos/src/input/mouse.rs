@@ -387,6 +387,7 @@ pub fn scroll_wheel_desktop(
             return Err(anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"));
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
+        set_explicit_flags(&event, CGEventFlags::CGEventFlagNull);
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
@@ -2118,6 +2119,9 @@ pub fn scroll_wheel_at_xy(
         let event =
             CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, wheel_y, wheel_x, 0)
                 .map_err(|_| anyhow::anyhow!("CGEvent::new_scroll_event failed"))?;
+        // A held Shift would turn this into a sideways scroll (a push-to-talk
+        // shortcut is held while the user asks to scroll).
+        set_explicit_flags(&event, CGEventFlags::CGEventFlagNull);
 
         let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
 
