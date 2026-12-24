@@ -942,6 +942,11 @@ async fn draw_step(conn: &CdpConnection, cdp: &str, step: &DrawStep) -> anyhow::
             for kind in ["keyDown", "keyUp"] {
                 let mut event = key.clone();
                 event["type"] = json!(kind);
+                // Chrome on macOS doesn't turn a sent Command+A into "select all" in a text box. Left unhandled,
+                // the key went on to the menu bar and opened About This Mac.
+                if kind == "keyDown" && key["code"] == "KeyA" && key["modifiers"] == 4 {
+                    event["commands"] = json!(["selectAll"]);
+                }
                 conn.call(Some(cdp), "Input.dispatchKeyEvent", event)
                     .await?;
             }
