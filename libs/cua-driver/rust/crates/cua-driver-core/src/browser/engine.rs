@@ -880,6 +880,8 @@ struct BrowserScreenshotViewport {
     page_y: f64,
     width: f64,
     height: f64,
+    /// Browser zoom (Cmd+plus): device-independent pixels per CSS pixel.
+    zoom: f64,
 }
 
 fn browser_screenshot_viewport(
@@ -910,6 +912,11 @@ fn browser_screenshot_viewport(
     let page_y = number("pageY")?;
     let width = number("clientWidth")?;
     let height = number("clientHeight")?;
+    let zoom = viewport
+        .get("zoom")
+        .and_then(Value::as_f64)
+        .filter(|zoom| zoom.is_finite() && *zoom > 0.0)
+        .unwrap_or(1.0);
     if page_x < 0.0 || page_y < 0.0 {
         return Err(route_err(
             "Page.getLayoutMetrics returned malformed data",
@@ -927,6 +934,7 @@ fn browser_screenshot_viewport(
         page_y,
         width,
         height,
+        zoom,
     })
 }
 
@@ -2755,7 +2763,9 @@ impl BrowserEngine {
             .map(|clip| apply_viewport_clip(clip, viewport.width, viewport.height))
             .transpose()
             .map_err(CaptureTabScreenshotError::InvalidArguments)?;
-        // CDP takes the clip in document coordinates: offset by the scroll.
+        // CDP takes the clip in document coordinates (offset by the scroll), in device-independent
+        // pixels, while the viewport is in CSS pixels. Without the zoom, a page at 125% came back
+        // cut off and 1.25 times too large for its reported size, so points read off it missed.
         let (clip_x, clip_y, clip_width, clip_height) = match clip {
             Some(clip) => (clip.x, clip.y, clip.width, clip.height),
             None => (0.0, 0.0, viewport.width, viewport.height),
@@ -2769,10 +2779,10 @@ impl BrowserEngine {
                     "fromSurface": true,
                     "captureBeyondViewport": false,
                     "clip": {
-                        "x": viewport.page_x + clip_x,
-                        "y": viewport.page_y + clip_y,
-                        "width": clip_width,
-                        "height": clip_height,
+                        "x": (viewport.page_x + clip_x) * viewport.zoom,
+                        "y": (viewport.page_y + clip_y) * viewport.zoom,
+                        "width": clip_width * viewport.zoom,
+                        "height": clip_height * viewport.zoom,
                         "scale": 1.0,
                     },
                 }),
