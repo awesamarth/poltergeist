@@ -886,6 +886,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "launch_app"
         | "bring_to_front"
         | "set_window_frame"
+        | "system_control"
         | "start_session"
         | "end_session"
         | "set_agent_cursor_enabled"

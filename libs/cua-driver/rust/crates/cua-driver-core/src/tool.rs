@@ -1104,6 +1104,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "list_windows" => &["window.list"],
         "bring_to_front" => &["window.activate"],
         "set_window_frame" => &["window.frame.set"],
+        "system_control" => &["system.media", "system.volume", "system.brightness"],
         "debug_window_info" => &["window.debug_info"],
 
         // ── permissions / config ─────────────────────────────────────
@@ -7640,6 +7641,7 @@ mod capability_tests {
         "list_windows",
         "bring_to_front",
         "set_window_frame",
+        "system_control",
         "debug_window_info",
         // permissions / config
         "check_permissions",
@@ -7725,6 +7727,10 @@ mod capability_tests {
         // config
         "system.config.read",
         "system.config.write",
+        // sound, media keys, brightness
+        "system.media",
+        "system.volume",
+        "system.brightness",
         // sessions
         "session.lifecycle.start",
         "session.lifecycle.read",

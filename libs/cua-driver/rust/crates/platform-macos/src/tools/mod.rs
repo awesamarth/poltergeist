@@ -21,6 +21,7 @@ mod press_key;
 mod right_click;
 mod scroll;
 mod set_value;
+mod system_control;
 mod type_text;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot
@@ -1643,6 +1644,7 @@ pub fn register_all(
     ));
     registry.register(Box::new(set_window_frame::SetWindowFrameTool));
     registry.register(Box::new(invoke_menu::InvokeMenuTool));
+    registry.register(Box::new(system_control::SystemControlTool));
     registry.register(pid_window_guarded(
         click::ClickTool::new(state.clone()),
         &pid_window_candidates,
