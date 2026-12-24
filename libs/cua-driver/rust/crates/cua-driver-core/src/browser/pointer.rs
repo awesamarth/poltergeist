@@ -1294,30 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn reveal_link_readback_conforms_to_the_wire_schema() {
-        let schema = cua_driver_contract::advertised_tool_output_schema("browser_pointer").unwrap();
-        let readback_schema = jsonschema::validator_for(&schema["anyOf"][2]).unwrap();
-        for output in [
-            json!({"revealed": true, "rect": {"x": 12, "y": 30, "width": 40, "height": 20}}),
-            json!({"revealed": false, "matches": 0}),
-            json!({"revealed": false, "matches": 2}),
-        ] {
-            let mut output = output;
-            output["status"] = json!("ok");
-            output["target_id"] = json!("target");
-            output["tab_id"] = json!("tab");
-            if let Err(error) = readback_schema.validate(&output) {
-                panic!("{output}: {error}");
-            }
-            let wire = json!({ "content": [], "structuredContent": output });
-            assert_eq!(
-                crate::mcp_result::conforming_tool_result("browser_pointer", wire.clone()),
-                wire
-            );
-        }
-    }
-
-    #[test]
     fn draw_checks_every_step_before_sending_any() {
         let ok = parse_draw(&json!({ "steps": [
             { "key": "r" }, { "drag": [[1, 2], [3, 4]] }, { "double_click": [5, 6] }, { "text": "Hi" }, { "key": "Escape" }

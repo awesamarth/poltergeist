@@ -10,6 +10,7 @@
 //! it would do what was asked.
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -317,6 +318,19 @@ fn needs_toggle(action: &str, playing: Option<bool>) -> bool {
     playing.map_or(true, |on| on == (action == "pause"))
 }
 
+/// What the last play/pause press here asked for, and when.
+static LAST_TOGGLE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
+/// An app can keep its sound output open for a while after it is paused, and
+/// take a moment to start one: right after a press here, what it asked for
+/// counts, not what CoreAudio still says.
+const TOGGLE_SETTLES: Duration = Duration::from_secs(10);
+
+fn just_toggled(last: Option<(bool, Instant)>, now: Instant) -> Option<bool> {
+    last.filter(|(_, at)| now.duration_since(*at) < TOGGLE_SETTLES)
+        .map(|(playing, _)| playing)
+}
+
 fn state() -> Value {
     json!({ "volume": volume(), "muted": muted(), "brightness": brightness(), "playing": playing() })
 }
@@ -350,22 +364,15 @@ fn run(action: &str, value: Option<f64>) -> Result<(bool, bool), String> {
             Ok((brightness().is_some_and(|v| v.abs_diff(level) <= 3), level != now))
         }
         "play" | "pause" => {
-            let on = || playing().map(|apps| !apps.is_empty());
-            let before = on();
-            if !needs_toggle(action, before) {
+            let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
+            let on = just_toggled(*last, Instant::now())
+                .or_else(|| playing().map(|apps| !apps.is_empty()));
+            if !needs_toggle(action, on) {
                 return Ok((true, false));
             }
             press_media_key(KEY_PLAY)?;
-            if before.is_none() {
-                return Ok((false, true));
-            }
-            let until = Instant::now() + Duration::from_millis(1500);
-            while Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-                if on() == Some(action == "play") {
-                    return Ok((true, true));
-                }
-            }
+            *last = Some((action == "play", Instant::now()));
+            // Not waited for: the sound can run on for seconds after a pause.
             Ok((false, true))
         }
         "next" | "previous" => {
@@ -455,5 +462,9 @@ mod tests {
         assert!(needs_toggle("play", Some(false)));
         assert!(!needs_toggle("play", Some(true)));
         assert!(needs_toggle("pause", None));
+        let now = Instant::now();
+        // Paused a second ago, the sound still running: play has to press.
+        assert_eq!(just_toggled(Some((false, now)), now + Duration::from_secs(1)), Some(false));
+        assert_eq!(just_toggled(Some((false, now)), now + TOGGLE_SETTLES), None);
     }
 }
