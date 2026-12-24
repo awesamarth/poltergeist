@@ -3,19 +3,14 @@
 //! The Mac's own sound, media playback and brightness: what the keyboard's
 //! top row does, without touching any app or window.
 //!
-//! Volume, mute and brightness are set directly and read back. Play, pause,
-//! next and previous are the media keys, which macOS hands to whichever app
-//! played last. The play/pause key is a toggle, so it is pressed only when
-//! the sound now playing (CoreAudio's list of apps with running output) says
-//! it would do what was asked.
+//! Volume, mute and brightness are set directly and read back. Play and pause
+//! are the commands macOS's own Now Playing controls send, never the toggle
+//! the keyboard has, so neither can do the opposite of what was asked. Next
+//! and previous are the media keys. All four go to whichever app played last.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use core_foundation::base::TCFType;
-use core_foundation::string::{CFString, CFStringRef};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -32,12 +27,6 @@ const DEFAULT_OUTPUT: u32 = code(b"dOut");
 /// The volume the Sound menu shows, also for devices with one per channel.
 const VIRTUAL_MAIN_VOLUME: u32 = code(b"vmvc");
 const MUTE: u32 = code(b"mute");
-const PROCESS_LIST: u32 = code(b"prs#");
-const PROCESS_BUNDLE_ID: u32 = code(b"pbid");
-const PROCESS_OUTPUT_RUNNING: u32 = code(b"piro");
-const PROCESS_INPUT_RUNNING: u32 = code(b"piri");
-
-const KEY_PLAY: isize = 16;
 const KEY_NEXT: isize = 17;
 const KEY_PREVIOUS: isize = 18;
 
@@ -52,13 +41,6 @@ struct Address {
 
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
-    fn AudioObjectGetPropertyDataSize(
-        id: u32,
-        address: *const Address,
-        qualifier_size: u32,
-        qualifier: *const c_void,
-        size: *mut u32,
-    ) -> i32;
     fn AudioObjectGetPropertyData(
         id: u32,
         address: *const Address,
@@ -152,60 +134,6 @@ fn muted() -> Option<bool> {
     get::<u32>(output_device().ok()?, MUTE, OUTPUT).map(|v| v != 0)
 }
 
-fn bundle_id(process: u32) -> Option<String> {
-    let raw = get::<usize>(process, PROCESS_BUNDLE_ID, GLOBAL)? as CFStringRef;
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: CoreAudio returns this string retained for the caller.
-    Some(unsafe { CFString::wrap_under_create_rule(raw) }.to_string())
-}
-
-/// Apps sending sound out now. An app that also records is in a call, not
-/// playing media; the alert-sound server is not media either. `None` when
-/// macOS cannot tell (before 14.2).
-fn playing() -> Option<Vec<String>> {
-    let address = Address {
-        selector: PROCESS_LIST,
-        scope: GLOBAL,
-        element: 0,
-    };
-    let mut size = 0u32;
-    // SAFETY: only writes `size`.
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address, 0, std::ptr::null(), &mut size)
-    };
-    if status != 0 {
-        return None;
-    }
-    let mut ids = vec![0u32; size as usize / 4];
-    // SAFETY: `ids` is writable for `size` bytes.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            SYSTEM_OBJECT,
-            &address,
-            0,
-            std::ptr::null(),
-            &mut size,
-            ids.as_mut_ptr().cast(),
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    ids.truncate(size as usize / 4);
-    let on = |id: u32, selector: u32| get::<u32>(id, selector, GLOBAL).unwrap_or(0) != 0;
-    let mut apps: Vec<String> = ids
-        .into_iter()
-        .filter(|id| on(*id, PROCESS_OUTPUT_RUNNING) && !on(*id, PROCESS_INPUT_RUNNING))
-        .map(|id| bundle_id(id).unwrap_or_else(|| "unknown".into()))
-        .filter(|app| app != "systemsoundserverd" && app != "com.apple.systemsoundserverd")
-        .collect();
-    apps.sort();
-    apps.dedup();
-    Some(apps)
-}
-
 /// Press and release a media key, as the keyboard does.
 fn press_media_key(key: isize) -> Result<(), String> {
     use objc2::{class, msg_send, runtime::AnyObject};
@@ -243,6 +171,33 @@ fn press_media_key(key: isize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Play or pause whatever played last. macOS says only that it took the
+/// command, not that an app acted on it.
+fn send_playback(play: bool) -> Result<(), String> {
+    type Send = unsafe extern "C" fn(i32, *const c_void) -> u8;
+    static F: std::sync::OnceLock<Option<Send>> = std::sync::OnceLock::new();
+    let send = F
+        .get_or_init(|| {
+            let path = c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote";
+            // SAFETY: a system framework, kept open; the symbol has this C signature.
+            unsafe {
+                let lib = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+                if lib.is_null() {
+                    return None;
+                }
+                let f = libc::dlsym(lib, c"MRMediaRemoteSendCommand".as_ptr());
+                (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, Send>(f))
+            }
+        })
+        .ok_or("this macOS has no playback control")?;
+    // SAFETY: a command number and no options.
+    if unsafe { send(if play { 0 } else { 1 }, std::ptr::null()) } != 0 {
+        Ok(())
+    } else {
+        Err("macOS did not take the playback command".into())
+    }
 }
 
 type GetBrightness = unsafe extern "C" fn(u32, *mut f32) -> i32;
@@ -313,26 +268,8 @@ fn target_level(action: &str, value: Option<f64>, now: u32) -> Result<u32, Strin
     Ok(level.round().clamp(0.0, 100.0) as u32)
 }
 
-/// Whether the play/pause toggle has to be pressed. Unknown (an older macOS): press.
-fn needs_toggle(action: &str, playing: Option<bool>) -> bool {
-    playing.map_or(true, |on| on == (action == "pause"))
-}
-
-/// What the last play/pause press here asked for, and when.
-static LAST_TOGGLE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
-
-/// An app can keep its sound output open for a while after it is paused, and
-/// take a moment to start one: right after a press here, what it asked for
-/// counts, not what CoreAudio still says.
-const TOGGLE_SETTLES: Duration = Duration::from_secs(10);
-
-fn just_toggled(last: Option<(bool, Instant)>, now: Instant) -> Option<bool> {
-    last.filter(|(_, at)| now.duration_since(*at) < TOGGLE_SETTLES)
-        .map(|(playing, _)| playing)
-}
-
 fn state() -> Value {
-    json!({ "volume": volume(), "muted": muted(), "brightness": brightness(), "playing": playing() })
+    json!({ "volume": volume(), "muted": muted(), "brightness": brightness() })
 }
 
 /// Do it. `true` when the result was read back, `false` when only sent.
@@ -348,7 +285,10 @@ fn run(action: &str, value: Option<f64>) -> Result<(bool, bool), String> {
             if muted() == Some(true) && level > 0 && action != "volume_down" {
                 set(device, MUTE, 0u32)?;
             }
-            Ok((volume().is_some_and(|v| v.abs_diff(level) <= 3), level != now))
+            Ok((
+                volume().is_some_and(|v| v.abs_diff(level) <= 3),
+                level != now,
+            ))
         }
         "mute" | "unmute" => {
             let want = action == "mute";
@@ -361,22 +301,21 @@ fn run(action: &str, value: Option<f64>) -> Result<(bool, bool), String> {
                 .ok_or("only the Mac's built-in screen can be changed, and it is not on")?;
             let level = target_level(action, value, now)?;
             set_brightness(level)?;
-            Ok((brightness().is_some_and(|v| v.abs_diff(level) <= 3), level != now))
+            Ok((
+                brightness().is_some_and(|v| v.abs_diff(level) <= 3),
+                level != now,
+            ))
         }
         "play" | "pause" => {
-            let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
-            let on = just_toggled(*last, Instant::now())
-                .or_else(|| playing().map(|apps| !apps.is_empty()));
-            if !needs_toggle(action, on) {
-                return Ok((true, false));
-            }
-            press_media_key(KEY_PLAY)?;
-            *last = Some((action == "play", Instant::now()));
-            // Not waited for: the sound can run on for seconds after a pause.
+            send_playback(action == "play")?;
             Ok((false, true))
         }
         "next" | "previous" => {
-            press_media_key(if action == "next" { KEY_NEXT } else { KEY_PREVIOUS })?;
+            press_media_key(if action == "next" {
+                KEY_NEXT
+            } else {
+                KEY_PREVIOUS
+            })?;
             Ok((false, true))
         }
         _ => Err(format!("unknown action {action:?}")),
@@ -395,10 +334,8 @@ impl Tool for SystemControlTool {
             description: "The Mac's own sound, media playback and screen brightness, without \
                  opening or activating any app. play, pause, next and previous go to whichever \
                  app played last, as the keyboard's media keys do: to control one named app, use \
-                 that app instead. pause does nothing when nothing is playing, and play does \
-                 nothing when something is. Brightness is the built-in screen's. status only \
-                 reads. Returns volume, muted, brightness and the apps now playing sound; \
-                 effect is `confirmed` when read back, `unverifiable` when only sent."
+                 that app instead. play and pause never toggle. Brightness is the built-in \
+                 screen's. status only reads. Returns volume, muted and brightness; effect is `confirmed` when read back, `unverifiable` when only sent."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -421,7 +358,11 @@ impl Tool for SystemControlTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let Some(action) = args.get("action").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(action) = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
             return ToolResult::error("system_control needs an action.");
         };
         let value = args.get("value").and_then(Value::as_f64);
@@ -432,7 +373,11 @@ impl Tool for SystemControlTool {
         match done {
             Ok(Ok((action, confirmed, changed, mut body))) => {
                 body["action"] = json!(action);
-                body["effect"] = json!(if confirmed { "confirmed" } else { "unverifiable" });
+                body["effect"] = json!(if confirmed {
+                    "confirmed"
+                } else {
+                    "unverifiable"
+                });
                 body["changed"] = json!(changed);
                 ToolResult::text(format!("{action}: {body}")).with_structured(body)
             }
@@ -453,18 +398,5 @@ mod tests {
         assert_eq!(target_level("brightness_down", None, 5), Ok(0));
         assert_eq!(target_level("set_volume", Some(30.0), 80), Ok(30));
         assert!(target_level("set_volume", None, 80).is_err());
-    }
-
-    #[test]
-    fn play_and_pause_never_toggle_the_wrong_way() {
-        assert!(needs_toggle("pause", Some(true)));
-        assert!(!needs_toggle("pause", Some(false)));
-        assert!(needs_toggle("play", Some(false)));
-        assert!(!needs_toggle("play", Some(true)));
-        assert!(needs_toggle("pause", None));
-        let now = Instant::now();
-        // Paused a second ago, the sound still running: play has to press.
-        assert_eq!(just_toggled(Some((false, now)), now + Duration::from_secs(1)), Some(false));
-        assert_eq!(just_toggled(Some((false, now)), now + TOGGLE_SETTLES), None);
     }
 }
